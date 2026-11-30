@@ -246,7 +246,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn only_the_remaining_interactive_request_receives_numbered_ready() {
-        use crate::command::serve::{CANCEL_EVENT, READY_EVENT, notify_yazi};
+        use crate::command::serve::{CANCEL_EVENT, notify_yazi};
         use std::collections::HashMap;
 
         let scheduler = new_service();
@@ -287,7 +287,7 @@ mod tests {
             notifications,
             [(
                 "34".to_owned(),
-                READY_EVENT.to_owned(),
+                "gridthumb-avif-ready".to_owned(),
                 serde_json::json!({
                     "file": fixture.file, "cache": fixture.cache,
                     "request_id": second_id, "session": session()
