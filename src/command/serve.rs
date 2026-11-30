@@ -654,20 +654,14 @@ fn worker(
         if std::env::var("VIMG_PROTO_MI_STATS").is_ok_and(|value| value == "1") {
             report_mi_stats();
         }
+        if completion.outcome == ServiceJobOutcome::Reused {
+            println!("[serve:{worker_id}] Cache hit: {}", job.file_name());
+        }
+        notify_yazi(&job, &completion, |receiver, event, payload| {
+            publish_yazi_event(&ya, receiver, event, payload)
+        });
         match completion.outcome {
             ServiceJobOutcome::Published | ServiceJobOutcome::Reused => {
-                if completion.outcome == ServiceJobOutcome::Reused {
-                    println!("[serve:{worker_id}] Cache hit: {}", job.file_name());
-                }
-                notify_yazi(
-                    &ya,
-                    &job.file,
-                    &job.cache,
-                    &completion.subscribers,
-                    &completion.delivery_numbers,
-                    READY_EVENT,
-                    None,
-                );
                 println!(
                     "[serve:{worker_id}] Done: {} ({:.1}s)",
                     job.file_name(),
@@ -681,15 +675,7 @@ fn worker(
                     started.elapsed().as_secs_f32()
                 );
             }
-            ServiceJobOutcome::Failed(reason) => notify_yazi(
-                &ya,
-                &job.file,
-                &job.cache,
-                &completion.subscribers,
-                &completion.delivery_numbers,
-                FAILED_EVENT,
-                Some(&reason),
-            ),
+            ServiceJobOutcome::Failed(_) => {}
         }
     }
 }
@@ -857,33 +843,30 @@ fn publish_manifest(job: &Job, backend: command::CaptureBackendPolicy) -> anyhow
 }
 
 fn notify_yazi(
-    ya: &Path,
-    video: &Path,
-    cache: &Path,
-    subscribers: &[String],
-    numbers: &HashMap<String, u64>,
-    event: &str,
-    failure_reason: Option<&str>,
+    job: &Job,
+    completion: &ServiceCompletion,
+    mut publish: impl FnMut(&str, &str, &str) -> anyhow::Result<()>,
 ) {
-    let payload = match failure_reason {
-        Some(reason) => serde_json::json!({
-            "file": video.to_string_lossy(),
-            "cache": cache.to_string_lossy(),
-            "error": reason,
-        }),
-        None => serde_json::json!({
-            "file": video.to_string_lossy(),
-            "cache": cache.to_string_lossy(),
-        }),
+    let (event, failure_reason) = match &completion.outcome {
+        ServiceJobOutcome::Published | ServiceJobOutcome::Reused => (READY_EVENT, None),
+        ServiceJobOutcome::Failed(reason) => (FAILED_EVENT, Some(reason)),
+        ServiceJobOutcome::Cancelled => return,
     };
-    for yazi_id in subscribers {
+    let mut payload = serde_json::json!({
+        "file": job.file.to_string_lossy(),
+        "cache": job.cache.to_string_lossy(),
+    });
+    if let Some(reason) = failure_reason {
+        payload["error"] = reason.as_str().into();
+    }
+    for yazi_id in &completion.subscribers {
         let mut payload = payload.clone();
-        if let Some(number) = numbers.get(yazi_id) {
+        if let Some(number) = completion.delivery_numbers.get(yazi_id) {
             payload["request_id"] = (*number).into();
             payload["session"] = delivery::session().into();
         }
         let payload = payload.to_string();
-        if let Err(error) = publish_yazi_event(ya, yazi_id, event, &payload) {
+        if let Err(error) = publish(yazi_id, event, &payload) {
             eprintln!("[serve] Cannot notify Yazi: {error}");
         }
     }

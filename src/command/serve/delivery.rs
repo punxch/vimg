@@ -243,6 +243,62 @@ mod tests {
         submit_dds_message(&format!("{REQUEST_EVENT},0,56,{body}"), service).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn only_the_remaining_interactive_request_receives_numbered_ready() {
+        use crate::command::serve::{CANCEL_EVENT, READY_EVENT, notify_yazi};
+        use std::collections::HashMap;
+
+        let scheduler = new_service();
+        let root = temporary_test_dir("numbered-shared-preview");
+        let fixture = cached_test_job(&root);
+        let send = |sender: &str, number| request(&scheduler, &fixture, sender, number, false);
+        let first_id = 17;
+        let second_id = 42;
+        assert_eq!(send("12", first_id), "accepted");
+        let job = scheduler.next();
+        let policy = CaptureBackendPolicy::Auto;
+        let result = complete_job(
+            &scheduler,
+            &job,
+            policy,
+            |_, run| {
+                run.with_waiting_encoder(|| {
+                    assert_eq!(send("34", second_id), "accepted");
+                    let body = serde_json::json!({"cache": job.cache, "request_id": first_id});
+                    submit_dds_message(&format!("{CANCEL_EVENT},0,12,{body}"), &scheduler).unwrap();
+                })
+            },
+            || publish_manifest(&job, policy),
+        );
+        assert_eq!(result.outcome, ServiceJobOutcome::Published);
+        assert_eq!(
+            result.delivery_numbers,
+            HashMap::from([("34".to_owned(), second_id)])
+        );
+
+        let mut notifications = Vec::new();
+        notify_yazi(&job, &result, |receiver, event, payload| {
+            let payload: serde_json::Value = serde_json::from_str(payload)?;
+            notifications.push((receiver.to_owned(), event.to_owned(), payload));
+            Ok(())
+        });
+        assert_eq!(
+            notifications,
+            [(
+                "34".to_owned(),
+                READY_EVENT.to_owned(),
+                serde_json::json!({
+                    "file": fixture.file, "cache": fixture.cache,
+                    "request_id": second_id, "session": session()
+                })
+            )]
+        );
+        assert_eq!(send("12", first_id), "cancelled");
+        assert_eq!(send("34", second_id), "ready");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn retransmission_observes_admission_and_completion_without_repeating_a_refresh() {
         let scheduler = new_service();
