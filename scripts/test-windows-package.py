@@ -63,6 +63,7 @@ def main():
         assert any(captures.glob("*.bmp"))
         run(lua, scripts / "test-gridthumb-preview.lua", package / "gridthumb.yazi/main.lua", exe)
         run(lua, scripts / "test-gridthumb-startup.lua", package / "gridthumb.yazi/main.lua")
+        run(lua, scripts / "test-gridthumb-scroll.lua", package / "gridthumb.yazi/main.lua")
     print("Extracted ZIP passed native preview, VCS, forced and automatic fallback, extract and Yazi routing.")
 
 

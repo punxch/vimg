@@ -26,7 +26,7 @@ ps = {
 plugin = dofile(arg[1] or "gridthumb.yazi/main.lua")
 plugin:setup { auto_start = false }
 local function request(file, cache)
-    plugin:generate_avif({ file = { url = file } }, cache)
+    plugin:generate_avif({ file = { url = file } }, cache .. ".avif")
 end
 request("a.mkv", "a")
 assert(#sent == 1 and sent[1].body.latest == true, "preview must opt into latest interest")

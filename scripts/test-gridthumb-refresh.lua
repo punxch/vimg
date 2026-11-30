@@ -6,8 +6,8 @@ cx = { active = { current = {}, preview = { skip = 20 } } }
 ya = {
     sync = function(fn) return function(...) return fn(state, ...) end end,
     file_cache = function(job)
-        assert(job.file == (video.bare or video) and job.skip == 20, "refresh must use the current file and skip")
-        return not disabled and "cache-20" or nil
+        assert(job.file == (video.bare or video) and (job.skip == 20 or job.skip == 0))
+        return not disabled and "cache-" .. job.skip or nil
     end,
     dbg = function() end,
     emit = function(action, args) events[#events + 1] = { action, args } end,
@@ -18,7 +18,8 @@ fs = {
     remove = function(kind, path)
         assert(kind == "file")
         removed[#removed + 1] = path
-        if switch then cx.active.current.hovered = { url = "another.mkv" } end
+        if switch == "file" then cx.active.current.hovered = { url = "another.mkv" } end
+        if switch == "position" then cx.active.preview.skip = 45 end
         if fail then return false, { kind = "PermissionDenied" } end
         if not files[path] then return false, { kind = "NotFound" } end
         files[path] = nil
@@ -33,19 +34,23 @@ local function reset()
     files = {
         ["video.mkv"] = { len = 123, mtime = 1000 },
         ["cache-20"] = { len = 10 },
+        ["cache-0"] = { len = 10 },
         ["cache-20.avif"] = { len = 20 },
-        ["cache-20.avif.123-1000.json"] = { len = 30 },
+        ["cache-0.avif"] = { len = 20 },
+        ["cache-0.avif.123-1000.json"] = { len = 30 },
         ["unrelated-cache"] = { len = 40 },
     }
     cx.active.current.hovered = video
+    cx.active.preview.skip = 20
 end
 local function refresh() plugin:entry { args = { "refresh" } } end
 reset()
 refresh()
-assert(#removed == 3 and not files["cache-20"] and not files["cache-20.avif"])
-assert(not files["cache-20.avif.123-1000.json"] and files["unrelated-cache"])
+assert(#removed == 3 and not files["cache-20"] and not files["cache-0.avif"])
+assert(not files["cache-0.avif.123-1000.json"] and files["unrelated-cache"])
+assert(files["cache-0"] and files["cache-20.avif"], "other JPEGs and legacy scroll caches must survive F5")
 assert(#sent == 1 and sent[1][1] == "vimg-gridthumb-request")
-assert(sent[1][2].refresh and sent[1][2].latest and sent[1][2].cache == "cache-20.avif")
+assert(sent[1][2].refresh and sent[1][2].latest and sent[1][2].cache == "cache-0.avif")
 assert(sent[1][2].source_size == 123 and sent[1][2].file == video.url)
 assert(#events == 1 and events[1][1] == "peek" and events[1][2].force)
 assert(events[1][2].only_if == video.url and events[1][2][1] == nil)
@@ -87,8 +92,12 @@ refresh()
 assert(#notifications == 1 and notifications[1].level == "error")
 assert(#sent == 0 and #events == 0, "deletion errors must not be reported as a refresh")
 reset()
-switch = true
+switch = "file"
 refresh()
-assert(#sent == 0, "a late refresh must not queue a file that is no longer hovered")
-assert(events[1][2].only_if == video.url)
+assert(#sent == 0 and #events == 0, "a late refresh must not queue or redraw a file that is no longer hovered")
+reset()
+switch = "position"
+refresh()
+assert(#sent == 1 and sent[1][2].refresh, "the shared grid must still be refreshed")
+assert(#events == 0, "a late refresh must not interrupt the newer position's preview")
 print("gridthumb refresh: cache removal, forced DDS regeneration, skip, missing files, errors and stale hover passed")

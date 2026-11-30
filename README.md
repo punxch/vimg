@@ -51,8 +51,13 @@ when the process exits, including after a crash. Other commands such as `preview
 and `vcs` can still run while the service is active.
 
 On a cache miss, the plugin first shows a static keyframe, then requests the
-animated grid. Static extraction uses one software decoding thread to avoid
-hardware-device startup for a single frame; the service uses its selected backend.
+animated grid. All seek positions for one video version share the position-zero
+AVIF and its manifest. A manual seek shows the keyframe for that position for
+at least 300 ms before switching back to the grid. Selecting a file with a
+published grid goes straight to the animation. Existing position-zero caches
+can be reused after upgrading. Static extraction uses one software decoding
+thread to avoid hardware-device startup for a single frame. The service uses
+its selected backend.
 On an empty static cache, builds with `in-process-decode` use `gridthumb preview` to
 probe, seek, scale and encode JPEG in one process, with one input open and full
 stream discovery. The native path covers a single progressive 8-bit YUV420
@@ -191,10 +196,11 @@ run = "plugin gridthumb refresh"
 desc = "Regenerate current video preview"
 ```
 
-This removes the hovered file's static image, animated grid and source manifest
-at the current preview position, then requests regeneration and forces a new
-preview. If generation is already running, the service runs one fresh job after
-it finishes and notifies Yazi when the refreshed grid is ready.
+F5 regenerates the current position's JPEG and the video's shared AVIF and
+manifest. Other positions keep their JPEGs. Windows using the same cache directory
+and waiting for that grid receive its completion. A window already displaying
+the grid picks up the replacement on its next preview. If generation is already
+running, the service schedules a fresh capture after it finishes.
 Startup and cache refresh use Yazi's existing plugin, shell and `peek --force`
 interfaces; no Yazi source changes or recompilation are needed. Keep the F5
 binding in `keymap.toml` so it does not override other plugins' key bindings.

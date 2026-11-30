@@ -34,8 +34,12 @@ To generate an animated contact sheet from PowerShell, run
    prepend_preloaders = [{ mime = "video/*", run = "gridthumb" }]
    ```
 
-4. Restart Yazi and select a video. The plugin shows the static preview first
-   and starts `gridthumb serve` when it needs the animated grid.
+4. Restart Yazi and select a video. A cached grid appears immediately.
+   On a cache miss the plugin shows a static preview and requests the grid
+   from `gridthumb serve`, starting it if needed.
+   Scrolling shows a keyframe for that position for at least 300 ms, then
+   returns to the same grid. To update an existing installation, also replace
+   the copy of `gridthumb.yazi` in your Yazi configuration.
 
 `manifest.json` lists binary hashes. See `LICENSE` for Gridthumb,
 `FFMPEG-SOURCE.txt` for the native filter build, and `fallback/LICENSE` and

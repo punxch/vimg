@@ -46,7 +46,7 @@ local function reset(options)
     plugin.setup(state, options)
 end
 local function request(file, refresh)
-    plugin:generate_avif({ file = { url = file or "a.mkv" } }, "cache", refresh)
+    plugin:generate_avif({ file = { url = file or "a.mkv" } }, "cache.avif", refresh)
 end
 local function run_start()
     local token = assert(events[1][2][2]:match("^start (%d+)$"))

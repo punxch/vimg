@@ -49,7 +49,7 @@ assert(plugin:preload(job))
 assert(#calls == 1 and probes == 0 and calls[1].args[1] == "preview")
 local args = calls[1].args
 assert(args[2] == "--output" and args[3] == "cache" and args[#args-1] == "--" and args[#args] == job.file.url)
-plugin:generate_avif(job, "cache")
+plugin:generate_avif(job, "cache.avif")
 assert(sent.duration_s == 12.5 and sent.codec == "h264" and sent.source_time_base_denominator == 1000)
 assert(plugin:preload(job) and #calls == 1 and probes == 1, "existing static image must skip combined helper and extraction")
 

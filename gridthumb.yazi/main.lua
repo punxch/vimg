@@ -6,6 +6,14 @@ end
 local function file_stat(url)
 	return (fs.stat or fs.cha)(url)
 end
+-- The static frame follows the seek position. The service's grid always
+-- samples the entire video, so keep the existing position-zero AVIF key.
+local function preview_caches(file, skip)
+	local still = ya.file_cache { file = file, skip = skip }
+	if not still then return end
+	local base = skip == 0 and still or ya.file_cache { file = file, skip = 0 }
+	if base then return still, Url(tostring(base) .. ".avif") end
+end
 local fallback_directory = ya.sync(function(state) return state.fallback_dir end)
 local function ffmpeg_tool(name)
 	local directory = fallback_directory()
@@ -36,10 +44,45 @@ local gridthumb_probe_available = ya.sync(function(state, available)
 end)
 local function cancel_stale_preview(state)
 	local hovered = active_tab().current.hovered
+	if state.still and (not hovered or state.still.file ~= tostring(hovered.url)) then state.still = nil end
 	if state.preview and (not hovered or state.preview.file ~= tostring(hovered.url)) then
 		ps.pub_to(0, "vimg-gridthumb-cancel", { cache = state.preview.cache, request_id = state.preview.request_id })
 		state.preview, state.pending, state.delivery = nil, nil, nil
 	end
+end
+
+-- A forced peek for DDS completion must not interrupt positional feedback.
+-- Keep only the newest interaction; Yazi cancels the previous peek on seek.
+local function expect_still(state, file, skip, hold)
+	state.still_sequence = (state.still_sequence or 0) + 1
+	state.still = { file = tostring(file), skip = skip, token = state.still_sequence, hold = hold }
+end
+
+local requested_still = ya.sync(function(state, file, skip)
+	local s = state.still
+	if s and s.file == file and s.skip == skip then return s.token, s.hold end
+end)
+
+local finish_still = ya.sync(function(state, token)
+	local s = state.still
+	if not s or s.token ~= token then return false end
+	state.still = nil
+	local tab = active_tab()
+	local hovered = tab.current.hovered
+	return hovered and tostring(hovered.url) == s.file and tab.preview.skip == s.skip
+end)
+
+local clamp_still = ya.sync(function(state, token, limit)
+	local s = state.still
+	if not s or s.token ~= token then return end
+	s.skip = limit
+	ya.emit("peek", { limit, only_if = Url(s.file), upper_bound = true, force = true })
+end)
+
+local function peek_when_ready(state, hovered)
+	local s = state.still
+	if s and s.file == tostring(hovered.url) and s.skip == active_tab().preview.skip then return end
+	ya.emit("peek", { only_if = hovered.url, force = true })
 end
 
 local function discover_service(state, request)
@@ -135,12 +178,23 @@ local refresh_target = ya.sync(function()
 	local mime = hovered and hovered:mime()
 	if mime and mime:match("^video/") then
 		local skip = active_tab().preview.skip or 0
+		local cache, avif = preview_caches(hovered.bare or hovered, skip)
 		return {
 			file = { url = hovered.url },
 			skip = skip,
-			cache = ya.file_cache { file = hovered.bare or hovered, skip = skip },
+			cache = cache,
+			avif = avif,
 		}
 	end
+end)
+
+local refresh_peek = ya.sync(function(state, file, skip)
+	local tab = active_tab()
+	local hovered = tab.current.hovered
+	if not hovered or tostring(hovered.url) ~= file or tab.preview.skip ~= skip then return end
+	local s = state.still
+	if not s or s.file ~= file or s.skip ~= skip then expect_still(state, file, skip, false) end
+	ya.emit("peek", { only_if = Url(file), force = true })
 end)
 
 local function source_descriptor(url)
@@ -216,7 +270,7 @@ local function delivery_result(state, body, status)
 	local hovered = active_tab().current.hovered
 	if not hovered or tostring(hovered.url) ~= request.file then return end
 	if status == "ready" then
-		ya.emit("peek", { only_if = hovered.url, force = true })
+		peek_when_ready(state, hovered)
 	elseif status == "busy" then
 		ya.notify { title = "gridthumb", content = "Preview service is busy", level = "warn", timeout = 3 }
 	elseif status == "failed" then
@@ -238,7 +292,10 @@ function M:setup(options)
 	self.service_args = options.service_args or {}
 	self.preview_helper = options and options.preview_helper or nil
 	ps.sub("hover", function() cancel_stale_preview(self) end)
-	ps.sub("tab", function() cancel_stale_preview(self) end)
+	ps.sub("tab", function()
+		self.still = nil
+		cancel_stale_preview(self)
+	end)
 	ps.sub_remote("gridthumb-service-ready", function(body)
 		if not self.service_starting or not body or body.token ~= self.service_token then
 			return
@@ -263,7 +320,7 @@ function M:setup(options)
 			ya.dbg("[gridthumb] avif ready:", tostring(body.cache))
 			-- The source file is unchanged, but its animated cache is now ready.
 			-- Force a new peek without resetting the current preview position.
-			ya.emit("peek", { only_if = hovered.url, force = true })
+			peek_when_ready(self, hovered)
 		end
 	end)
 end
@@ -317,7 +374,7 @@ function M:entry(job)
 	if not cache then
 		return
 	end
-	local avif = Url(tostring(cache) .. ".avif")
+	local avif = target.avif
 	local paths = { cache, avif }
 	local source = source_descriptor(target.file.url)
 	if source then
@@ -332,62 +389,77 @@ function M:entry(job)
 	media_descriptors[tostring(target.file.url)] = nil
 	-- Force regeneration even if a previous capture republishes its cache while
 	-- these files are being removed. The service coalesces in-flight refreshes.
-	self:generate_avif(target, cache, true)
-	ya.emit("peek", { only_if = target.file.url, force = true })
+	self:generate_avif(target, avif, true)
+	refresh_peek(tostring(target.file.url), target.skip)
 end
 
 function M:peek(job)
-	local start, cache = os.clock(), ya.file_cache(job)
-	if not cache then
-		return
-	end
-
-	-- Try avif first (animated grid, generated by gridthumb serve)
-	local cache_avif = Url(tostring(cache) .. ".avif")
-	if avif_is_current(job.file.url, cache_avif) then
-		ya.sleep(math.max(0, rt.preview.image_delay / 1000 + start - os.clock()))
+	local start = os.clock()
+	local cache, cache_avif = preview_caches(job.file, job.skip)
+	if not cache then return end
+	local token, hold = requested_still(tostring(job.file.url), job.skip)
+	local function show_animation()
 		local _, err = ya.image_show(cache_avif, job.area)
 		return ya.preview_widget(job, err)
 	end
+	if not token and avif_is_current(job.file.url, cache_avif) then
+		ya.sleep(math.max(0, rt.preview.image_delay / 1000 + start - os.clock()))
+		return show_animation()
+	end
 
-	-- Fallback: run preload (ffmpeg + gridthumb)
-	local ok, err = self:preload(job)
+	local ok, err = self:prepare_still(job, cache, token)
 	if not ok or err then
+		if token and err and finish_still(token) and avif_is_current(job.file.url, cache_avif) then
+			return show_animation()
+		end
 		return ya.preview_widget(job, err)
 	end
 
-	-- Show static image
 	ya.sleep(math.max(0, rt.preview.image_delay / 1000 + start - os.clock()))
 	local _, err = ya.image_show(cache, job.area)
 	ya.preview_widget(job, err)
 
-	-- Queue AVIF generation; the service notifies this instance when it is ready.
-	self:generate_avif(job, cache)
+	-- Submit before waiting so the service can render while the JPEG is visible.
+	local ready = self:generate_avif(job, cache_avif)
+	if token then
+		if hold and not err then ya.sleep(0.300) end
+		if not finish_still(token) then return end
+		-- A ready notification during the hold was deliberately deferred.
+		if ready then
+			-- Another window may have invalidated the cache with F5.
+			ready = self:generate_avif(job, cache_avif)
+		else
+			ready = avif_is_current(job.file.url, cache_avif)
+		end
+	end
+	if ready then return show_animation() end
 end
 
 function M:seek(job)
 	local h = active_tab().current.hovered
 	if h and h.url == job.file.url then
+		local skip = math.max(0, active_tab().preview.skip + job.units)
+		expect_still(self, h.url, skip, true)
 		ya.emit("peek", {
-			math.max(0, active_tab().preview.skip + job.units),
+			skip,
 			only_if = job.file.url,
+			force = true,
 		})
 	end
 end
 
 function M:preload(job)
 	ya.dbg("[gridthumb] preload:", tostring(job.file.url))
-	local cache = ya.file_cache(job)
-	if not cache then
-		return true
-	end
+	local cache, cache_avif = preview_caches(job.file, job.skip)
+	if not cache or avif_is_current(job.file.url, cache_avif) then return true end
+	return self:prepare_still(job, cache)
+end
 
-	local cache_avif = Url(tostring(cache) .. ".avif")
-	if avif_is_current(job.file.url, cache_avif) then
-		return true
-	end
-
+function M:prepare_still(job, cache, token)
 	local cha = file_stat(cache)
+	-- Both cover-art and ordinary video accept 0..90. A cached JPEG in
+	-- that range can be shown immediately on a seek without probing again.
+	if token and job.skip <= 90 and cha and cha.len > 0 then return true end
 	local meta, err
 	if not (cha and cha.len > 0) then
 		meta = self.prepare_preview(job, cache)
@@ -405,7 +477,12 @@ function M:preload(job)
 	local pic = M.has_pic(meta)
 	local percent = (pic and 0 or 5) + job.skip
 	if percent > 95 then
-		ya.emit("peek", { pic and 95 or 90, only_if = job.file.url, upper_bound = true })
+		local limit = pic and 95 or 90
+		if token then
+			clamp_still(token, limit)
+		else
+			ya.emit("peek", { limit, only_if = job.file.url, upper_bound = true })
+		end
 		return false
 	end
 
@@ -450,10 +527,9 @@ function M:preload(job)
 end
 
 --- Queue AVIF generation via gridthumb serve without delaying the static preview.
-function M:generate_avif(job, cache, refresh)
-	local cache_avif = tostring(cache) .. ".avif"
-	if not refresh and avif_is_current(job.file.url, Url(cache_avif)) then
-		return
+function M:generate_avif(job, cache_avif, refresh)
+	if not refresh and avif_is_current(job.file.url, cache_avif) then
+		return true
 	end
 
 	local file_url = tostring(job.file.url)
@@ -463,7 +539,7 @@ function M:generate_avif(job, cache, refresh)
 	end
 	local request = {
 		file = file_url,
-		cache = cache_avif,
+		cache = tostring(cache_avif),
 		source_size = source.size,
 		source_modified_s = source.modified_s,
 		refresh = refresh or nil,
@@ -482,7 +558,7 @@ function M:generate_avif(job, cache, refresh)
 		request.source_time_base_numerator = source.source_time_base_numerator
 		request.source_time_base_denominator = source.source_time_base_denominator
 	end
-	ya.dbg("[gridthumb] DDS:", file_url, "->", cache_avif)
+	ya.dbg("[gridthumb] DDS:", file_url, "->", tostring(cache_avif))
 	publish_avif_request(request)
 end
 

@@ -29,7 +29,7 @@ local job = { file = { url = "video.mkv" }, skip = 0 }
 local function request(streams)
     meta = { format = { duration = "12.5" }, streams = streams }
     assert(plugin:preload(job))
-    plugin:generate_avif(job, "preview")
+    plugin:generate_avif(job, "preview.avif")
     return sent
 end
 local single = request({ video })
