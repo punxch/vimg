@@ -657,20 +657,10 @@ impl super::CaptureInterrupt for FrameBarrier {
         self.ready.notify_all();
         #[cfg(windows)]
         {
-            use std::os::windows::io::AsRawHandle;
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn TerminateProcess(
-                    process: std::os::windows::io::RawHandle,
-                    exit_code: u32,
-                ) -> i32;
-            }
             let children = std::mem::take(&mut state.children);
             drop(state);
             for child in children {
-                // Duplicates retain the exact process object across PID reuse.
-                // Termination releases a blocked pipe read. Its owner still waits.
-                unsafe { TerminateProcess(child.as_raw_handle(), 1) };
+                crate::process::terminate_child(&child);
             }
         }
     }

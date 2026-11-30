@@ -93,7 +93,26 @@ pub struct Vcs {
 #[derive(Default)]
 pub(super) struct PreviewRun {
     phase: AtomicU8,
-    capture: Mutex<Option<Weak<dyn command::CaptureInterrupt>>>,
+    interrupts: Mutex<PreviewInterrupts>,
+}
+
+#[derive(Default)]
+pub(super) struct PreviewInterrupts {
+    capture: Option<Weak<dyn command::CaptureInterrupt>>,
+    #[cfg(windows)]
+    waiting_encoder: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl PreviewInterrupts {
+    pub(super) fn interrupt(self) {
+        #[cfg(windows)]
+        if let Some(child) = self.waiting_encoder {
+            crate::process::terminate_child(&child);
+        }
+        if let Some(capture) = self.capture.and_then(|handle| handle.upgrade()) {
+            capture.interrupt();
+        }
+    }
 }
 
 impl PreviewRun {
@@ -103,8 +122,8 @@ impl PreviewRun {
 
     // Claim cancellation under the queue lock. The caller interrupts the
     // selected attempt after releasing that lock.
-    pub(super) fn cancel(&self) -> Option<Arc<dyn command::CaptureInterrupt>> {
-        let capture = self.capture.lock().unwrap();
+    pub(super) fn cancel(&self) -> Option<PreviewInterrupts> {
+        let mut interrupts = self.interrupts.lock().unwrap();
         self.phase
             .compare_exchange(
                 Self::RENDERING,
@@ -113,17 +132,33 @@ impl PreviewRun {
                 Ordering::Relaxed,
             )
             .ok()?;
-        capture.as_ref()?.upgrade()
+        Some(std::mem::take(&mut *interrupts))
     }
 
     fn attach_capture(
         &self,
         handle: Option<Arc<dyn command::CaptureInterrupt>>,
     ) -> anyhow::Result<()> {
-        let mut capture = self.capture.lock().unwrap();
+        let mut interrupts = self.interrupts.lock().unwrap();
         self.checkpoint()?;
-        *capture = handle.as_ref().map(Arc::downgrade);
+        interrupts.capture = handle.as_ref().map(Arc::downgrade);
         Ok(())
+    }
+
+    fn wait_for_encoder(&self, child: &mut Child) -> anyhow::Result<std::process::ExitStatus> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle;
+            let mut interrupts = self.interrupts.lock().unwrap();
+            self.checkpoint()?;
+            // Register before waiting so a concurrent withdrawal either rejects
+            // registration or receives this exact process handle.
+            interrupts.waiting_encoder = Some(child.as_handle().try_clone_to_owned()?);
+        }
+        let status = child.wait();
+        #[cfg(windows)]
+        self.interrupts.lock().unwrap().waiting_encoder.take();
+        Ok(status?)
     }
 
     pub(super) fn is_cancelled(&self) -> bool {
@@ -708,13 +743,17 @@ impl<'a> GridEncoder<'a> {
         }
     }
 
-    fn finish(&mut self, format: &str) -> Result<Duration, command::CaptureAttemptError> {
+    fn finish(
+        &mut self,
+        format: &str,
+        control: &PreviewRun,
+    ) -> Result<Duration, command::CaptureAttemptError> {
         match self {
             Self::Pending { .. } => Err(command::CaptureAttemptError::fatal(anyhow::anyhow!(
                 "cannot finish an encoder before receiving a grid"
             ))),
             Self::Subprocess(encoder) => encoder
-                .finish(format)
+                .finish(format, control)
                 .map_err(command::CaptureAttemptError::fatal),
             #[cfg(feature = "in-process-decode")]
             Self::InProcess(encoder) => {
@@ -759,17 +798,17 @@ impl AttemptEncoder {
         Ok(())
     }
 
-    fn finish(&mut self, format: &str) -> anyhow::Result<Duration> {
+    fn finish(&mut self, format: &str, control: &PreviewRun) -> anyhow::Result<Duration> {
         // Flushing and dropping the writer closes stdin so ffmpeg sees EOF.
         if let Some(mut writer) = self.writer.take() {
             std::io::Write::flush(&mut writer)?;
         }
         let tail_started = Instant::now();
-        let status = self
+        let child = self
             .child
             .as_mut()
-            .context("encoder attempt has already been closed")?
-            .wait()?;
+            .context("encoder attempt has already been closed")?;
+        let status = control.wait_for_encoder(child)?;
         self.child.take();
         ensure!(status.success(), "ffmpeg convert-to-{format} failed");
         Ok(tail_started.elapsed())
@@ -862,13 +901,16 @@ fn run_vcs_attempt(
         .control
         .checkpoint()
         .map_err(command::CaptureAttemptError::fatal)?;
-    let encoder_tail = encoder.finish(if context.is_jpg {
-        "jpg"
-    } else if context.is_webp {
-        "webp"
-    } else {
-        "avif"
-    })?;
+    let encoder_tail = encoder.finish(
+        if context.is_jpg {
+            "jpg"
+        } else if context.is_webp {
+            "webp"
+        } else {
+            "avif"
+        },
+        context.control,
+    )?;
     let capture_completion = stream.finish()?;
 
     Ok(VcsAttempt {
@@ -1106,7 +1148,10 @@ mod tests {
             encoder.write_grid(grid).map_err(error_message).unwrap();
             assert!(output.path.exists());
         }
-        encoder.finish("avif").map_err(error_message).unwrap();
+        encoder
+            .finish("avif", &PreviewRun::default())
+            .map_err(error_message)
+            .unwrap();
         assert!(fs::metadata(&output.path).unwrap().len() > 0);
         assert!(
             !opened_before_grid,
@@ -1205,6 +1250,87 @@ mod tests {
         publishing.begin_publication().unwrap();
         publishing.cancel();
         assert!(!publishing.is_cancelled());
+    }
+
+    #[cfg(windows)]
+    impl PreviewRun {
+        // Exercise the subprocess finish path with a child whose natural exit
+        // is gated by the test. The service tests drive real waiter withdrawals.
+        pub(in crate::command) fn with_waiting_encoder(
+            &self,
+            withdraw: impl FnOnce(),
+        ) -> anyhow::Result<()> {
+            let mut child = Command::new("cmd.exe")
+                .args(["/d", "/q", "/c", "set /p gate= & exit /b 0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()?;
+            std::thread::scope(|scope| {
+                let gate = child.stdin.take().unwrap();
+                let worker = scope.spawn(move || {
+                    GridEncoder::Subprocess(AttemptEncoder::new(child))
+                        .finish("avif", self)
+                        .is_ok()
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while self.interrupts.lock().unwrap().waiting_encoder.is_none() {
+                    assert!(
+                        !worker.is_finished() && Instant::now() < deadline,
+                        "encoder did not enter wait"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                withdraw();
+                if self.is_cancelled() {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !worker.is_finished() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "last withdrawal left the encoder waiting"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                drop(gate);
+                ensure!(
+                    worker.join().unwrap(),
+                    "encoder did not finish successfully"
+                );
+                Ok(())
+            })
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_one_run_leaves_another_waiting_encoder_alive() {
+        let first = PreviewRun::default();
+        let second = PreviewRun::default();
+        let result = first.with_waiting_encoder(|| {
+            second
+                .with_waiting_encoder(|| first.cancel().unwrap().interrupt())
+                .expect("other encoder should exit successfully when its gate opens");
+        });
+        assert!(first.is_cancelled() && result.is_err());
+        assert!(!second.is_cancelled());
+        assert!(second.interrupts.lock().unwrap().waiting_encoder.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_run_rejects_an_encoder_reaching_wait_late() {
+        let run = PreviewRun::default();
+        run.cancel().unwrap().interrupt();
+        let child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let mut encoder = AttemptEncoder::new(child);
+        assert_eq!(
+            encoder.finish("avif", &run).unwrap_err().to_string(),
+            "preview cancelled"
+        );
+        assert!(run.interrupts.lock().unwrap().waiting_encoder.is_none());
     }
 
     #[test]

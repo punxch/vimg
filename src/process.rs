@@ -1,5 +1,18 @@
 use std::{borrow::Cow, ffi::OsStr, sync::Arc};
 
+/// Signal the process referenced by the duplicated handle. Its owner still
+/// waits for exit before releasing the job's resources.
+#[cfg(windows)]
+pub(crate) fn terminate_child(child: &std::os::windows::io::OwnedHandle) {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn TerminateProcess(process: RawHandle, exit_code: u32) -> i32;
+    }
+    // A natural exit racing this call needs no further action.
+    unsafe { TerminateProcess(child.as_raw_handle(), 1) };
+}
+
 pub(crate) fn probe_file(
     path: &std::path::Path,
 ) -> Result<ffprobe::FfProbe, ffprobe::FfProbeError> {

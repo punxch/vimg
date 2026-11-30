@@ -1,4 +1,4 @@
-use super::vcs::PreviewRun;
+use super::vcs::{PreviewInterrupts, PreviewRun};
 mod delivery;
 use crate::command;
 use anyhow::{Context, ensure};
@@ -244,7 +244,7 @@ impl Scheduler {
         state: &mut QueueState,
         job: Job,
         latest: bool,
-    ) -> (SubmitResult, Option<Arc<dyn command::CaptureInterrupt>>) {
+    ) -> (SubmitResult, Option<PreviewInterrupts>) {
         let interrupt = if latest
             && let Some(id) = &job.yazi_id
             && state
@@ -422,10 +422,7 @@ impl Scheduler {
     }
 }
 
-fn remove_orphaned_preview(
-    state: &mut QueueState,
-    cache: &Path,
-) -> Option<Arc<dyn command::CaptureInterrupt>> {
+fn remove_orphaned_preview(state: &mut QueueState, cache: &Path) -> Option<PreviewInterrupts> {
     if state.subscribers.contains_key(cache)
         || state.previews.values().any(|current| current == cache)
     {
@@ -1190,6 +1187,50 @@ mod tests {
                 result.subscribers,
                 subscriber.into_iter().collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_last_withdrawal_interrupts_a_waiting_encoder() {
+        for keep_batch in [false, true] {
+            let scheduler = Scheduler {
+                state: Mutex::default(),
+                ready: Condvar::new(),
+            };
+            let mut request = job("waiting-encoder.avif");
+            for sender in ["1", "2"] {
+                request.yazi_id = Some(sender.into());
+                scheduler.submit_inner(request.clone(), true);
+            }
+            let active = scheduler.next();
+            if keep_batch {
+                request.yazi_id = Some("batch".into());
+                scheduler.submit(request);
+            }
+            let result = complete_job(
+                &scheduler,
+                &active,
+                command::CaptureBackendPolicy::Auto,
+                |_, run| {
+                    run.with_waiting_encoder(|| {
+                        scheduler.cancel_preview("1", &active.cache, None);
+                        assert!(!run.is_cancelled());
+                        scheduler.cancel_preview("2", &active.cache, None);
+                    })
+                },
+                || {
+                    assert!(keep_batch, "cancelled encoder must not publish");
+                    Ok(())
+                },
+            );
+            if keep_batch {
+                assert_eq!(result.outcome, ServiceJobOutcome::Published);
+                assert_eq!(result.subscribers, ["batch"]);
+            } else {
+                assert_eq!(result.outcome, ServiceJobOutcome::Cancelled);
+                assert!(result.subscribers.is_empty());
+            }
         }
     }
 
