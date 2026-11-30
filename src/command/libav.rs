@@ -70,6 +70,7 @@ struct ProtoConfig {
     hwaccel: Option<ProtoHw>,
     probe: bool,
     dump_dir: Option<PathBuf>,
+    dump_slots: std::ops::Range<usize>,
 }
 
 impl Default for ProtoConfig {
@@ -78,6 +79,7 @@ impl Default for ProtoConfig {
             hwaccel: None,
             probe: false,
             dump_dir: None,
+            dump_slots: 0..0,
         }
     }
 }
@@ -264,10 +266,11 @@ pub(super) fn start(
     // workers run concurrently.
     let _ = plan.concurrency();
 
-    let mut receivers = Vec::with_capacity(plan.capture_count());
-    let mut workers = Vec::with_capacity(plan.capture_count());
+    let window_count = plan.windows().len();
+    let mut receivers = Vec::with_capacity(window_count);
+    let mut workers = Vec::with_capacity(window_count);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let records = authority.then(|| Arc::new(Mutex::new(vec![None; plan.capture_count()])));
+    let records = authority.then(|| Arc::new(Mutex::new(vec![None; window_count])));
     let ready = Arc::new(FrameReady::default());
     for (window, schedule) in plan
         .windows()
@@ -285,7 +288,10 @@ pub(super) fn start(
         let dimensions = plan.frame_dimensions();
         let records = records.clone();
         let cancelled = Arc::clone(&cancelled);
-        let proto_for_worker = proto.clone();
+        let mut proto_for_worker = proto.clone();
+        if proto.dump_dir.is_some() {
+            proto_for_worker.dump_slots = plan.slots_for_window(window.capture_index());
+        }
         let hw_device_for_worker = hw_device.clone();
         workers.push(thread::spawn(move || {
             let result = decode_capture(DecodeRequest {
@@ -309,7 +315,7 @@ pub(super) fn start(
     Ok(Box::new(LibavCaptureAttempt {
         receivers: Mutex::new(receivers),
         next: Mutex::new(0),
-        capture_count: plan.capture_count(),
+        capture_count: window_count,
         workers,
         records,
         cancelled,
@@ -1024,7 +1030,9 @@ fn emit_scheduled_frames(
             });
         }
         if let Some(dump_dir) = &proto.dump_dir {
-            dump_scheduled(dump_dir, frame, image)?;
+            for slot in proto.dump_slots.clone() {
+                dump_scheduled(dump_dir, slot, frame, image)?;
+            }
         }
         sender
             .send(Ok(CaptureFrame {
@@ -1053,6 +1061,7 @@ fn receive_scaled_frame(scaler: &mut filter::Graph, rgb: &mut Video) -> anyhow::
 
 fn dump_scheduled(
     dump_dir: &std::path::Path,
+    slot: usize,
     frame: crate::command::frame_schedule::ScheduledFrame,
     image: &RgbImage,
 ) -> anyhow::Result<()> {
@@ -1060,14 +1069,14 @@ fn dump_scheduled(
     std::fs::write(
         dump_dir.join(format!(
             "cap{:02}_anim{:02}.rgb",
-            frame.capture_index, frame.animation_index
+            slot, frame.animation_index
         )),
         image.as_raw(),
     )?;
     let mut pts_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dump_dir.join(format!("pts_cap{:02}.txt", frame.capture_index)))?;
+        .open(dump_dir.join(format!("pts_cap{slot:02}.txt")))?;
     writeln!(
         pts_file,
         "anim{:02} pts={}",

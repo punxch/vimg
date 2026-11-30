@@ -1274,7 +1274,8 @@ mod tests {
             source_time_base: Some(crate::command::frame_schedule::Rational::new(1, 1_000)),
         });
         let capture =
-            command::Capture::plan(&vcs.args, vcs.capture_height, vcs.capture_width, 0).unwrap();
+            command::Capture::plan(&vcs.args, vcs.capture_height, vcs.capture_width, false)
+                .unwrap();
         let started = RefCell::new(Vec::new());
         let published = Cell::new(false);
 
@@ -1496,11 +1497,11 @@ mod tests {
             job.media.as_ref(),
             command::CaptureBackendPolicy::Auto,
         );
-        let capture = command::Capture::plan(&vcs.args, Some(160), None, 4).unwrap();
+        let capture = command::Capture::plan(&vcs.args, Some(160), None, false).unwrap();
         assert_eq!(capture.capture_plan().media().codec, "h264");
         let mut partial = vcs.args;
         partial.media.as_mut().unwrap().codec = None;
-        assert!(command::Capture::plan(&partial, Some(160), None, 4).is_err());
+        assert!(command::Capture::plan(&partial, Some(160), None, false).is_err());
     }
 
     fn cached_test_job(root: &Path) -> Job {
@@ -1906,7 +1907,7 @@ mod tests {
         assert!((1..=MAX_JOBS).contains(&worker_count));
         let policy = command::CaptureBackendPolicy::Libav;
         let vcs = vcs_for_job(&video, &root.join("unused.avif"), None, policy);
-        let capture = command::Capture::plan(&vcs.args, Some(160), None, 4).unwrap();
+        let capture = command::Capture::plan(&vcs.args, Some(160), None, false).unwrap();
         let properties = capture.capture_plan().media();
         let media = command::MediaDescriptor {
             duration_s: Some(properties.duration_s),
@@ -2018,7 +2019,7 @@ mod tests {
         let policy = command::CaptureBackendPolicy::Libav;
         configure_benchmark_cpu_policy();
         let vcs = vcs_for_job(&video, &root.join("unused.avif"), None, policy);
-        let capture = command::Capture::plan(&vcs.args, Some(160), None, 4).unwrap();
+        let capture = command::Capture::plan(&vcs.args, Some(160), None, false).unwrap();
         let properties = capture.capture_plan().media();
         let media = command::MediaDescriptor {
             duration_s: Some(properties.duration_s),

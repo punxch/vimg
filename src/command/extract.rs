@@ -242,7 +242,7 @@ impl Extract {
         // Every grid frame needs one image from each sampling point. Start one
         // single-threaded process per point and synchronize after each frame so a
         // fast producer cannot fill the bounded channel with future frames.
-        let process_count = plan.capture_count().max(1);
+        let process_count = plan.windows().len().max(1);
         let (sender, receiver) = sync_channel((process_count * 2).max(1));
         let frame_barrier = Arc::new(FrameBarrier::new(process_count));
         let authority_records = authority.then(|| Arc::new(Mutex::new(vec![None; process_count])));

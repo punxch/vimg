@@ -15,7 +15,7 @@ use std::{
 
 /// 0 means unbounded — the effective limit is the capture count.
 const fn effective_concurrency(requested: usize, capture_count: usize) -> usize {
-    if requested == 0 {
+    if requested == 0 || requested > capture_count {
         capture_count
     } else {
         requested
@@ -51,10 +51,12 @@ pub(crate) struct CapturePlan {
     )]
     has_custom_video_filter: bool,
     windows: Vec<CaptureWindow>,
+    /// Ordered grid slots index the physical windows shared by all backends.
+    slot_windows: Vec<usize>,
     frame_width: u32,
     frame_height: u32,
     labels: Vec<String>,
-    /// Maximum concurrent capture points. 0 = unbounded (use `capture_count`).
+    /// Maximum number of concurrent physical windows.
     concurrency: usize,
 }
 
@@ -72,7 +74,7 @@ impl CapturePlan {
         extract: &Extract,
         capture_height: Option<u32>,
         capture_width: Option<u32>,
-        concurrency: usize,
+        reuse_windows: bool,
     ) -> anyhow::Result<Self> {
         let media = media_properties(extract)?;
         let video_duration_s = media.duration_s;
@@ -94,28 +96,33 @@ impl CapturePlan {
         );
         let capture_frames = extract.capture_frames() as usize;
         let interval = available_duration_s / extract.number as f32;
-        let windows = (0..extract.number)
-            .map(|capture_index| {
-                let start_s = extract.ignore_start.to_secs(video_duration_s)
-                    + interval * 0.5
-                    + interval * capture_index as f32;
-                CaptureWindow::new(
-                    capture_index as usize,
-                    start_s.min(video_duration_s - extract.capture_time.seconds),
+        let mut windows: Vec<CaptureWindow> = Vec::new();
+        let mut slot_windows = Vec::new();
+        let mut labels = Vec::new();
+        for slot in 0..extract.number {
+            let start_s = extract.ignore_start.to_secs(video_duration_s)
+                + interval * 0.5
+                + interval * slot as f32;
+            let start_s = start_s.min(video_duration_s - extract.capture_time.seconds);
+            // Starts are ordered. Duration, output rate and frame count are
+            // common to the plan, so equal starts describe identical windows.
+            if !reuse_windows || windows.last().is_none_or(|w| w.start_s() != start_s) {
+                windows.push(CaptureWindow::new(
+                    windows.len(),
+                    start_s,
                     extract.capture_time.seconds,
                     capture_frames,
-                )
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let labels = windows
-            .iter()
-            .map(|window| label::seconds_text(window.start_s() as u32))
-            .collect();
+                )?);
+            }
+            slot_windows.push(windows.len() - 1);
+            labels.push(label::seconds_text(start_s as u32));
+        }
         let schedules = windows
             .iter()
             .map(|window| window.schedule(media.source_time_base))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        let concurrency = effective_concurrency(extract.threads, windows.len());
         Ok(Self {
             media,
             schedules,
@@ -123,15 +130,25 @@ impl CapturePlan {
             vfilter,
             has_custom_video_filter: extract.vfilter.is_some(),
             windows,
+            slot_windows,
             frame_width,
             frame_height,
             labels,
-            concurrency: effective_concurrency(concurrency, extract.number as usize),
+            concurrency,
         })
     }
 
     pub(crate) fn capture_count(&self) -> usize {
-        self.windows.len()
+        self.slot_windows.len()
+    }
+
+    pub(crate) fn slot_windows(&self) -> &[usize] {
+        &self.slot_windows
+    }
+
+    pub(crate) fn slots_for_window(&self, window: usize) -> std::ops::Range<usize> {
+        self.slot_windows.partition_point(|&w| w < window)
+            ..self.slot_windows.partition_point(|&w| w <= window)
     }
 
     #[cfg_attr(
@@ -452,10 +469,10 @@ impl Capture {
         extract: &Extract,
         capture_height: Option<u32>,
         capture_width: Option<u32>,
-        concurrency: usize,
+        reuse_windows: bool,
     ) -> anyhow::Result<Self> {
         Ok(Self {
-            plan: CapturePlan::from_extract(extract, capture_height, capture_width, concurrency)?,
+            plan: CapturePlan::from_extract(extract, capture_height, capture_width, reuse_windows)?,
         })
     }
 
@@ -937,7 +954,7 @@ mod tests {
     fn preview_capture_plan_normalizes_media_windows_dimensions_and_labels_once() {
         let extract = preview_extract("preview.mkv");
 
-        let capture = Capture::plan(&extract, Some(160), None, 0).unwrap();
+        let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
         let plan = capture.capture_plan();
 
         assert_eq!(plan.capture_count(), 9);
@@ -966,6 +983,40 @@ mod tests {
                 "00:01", "00:03", "00:05", "00:07", "00:09", "00:11", "00:13", "00:15", "00:16"
             ]
         );
+    }
+
+    #[test]
+    fn exact_window_reuse_keeps_all_grid_slots_and_their_original_starts() {
+        for (duration, expected) in [
+            (0.8, [0; 9]),
+            (1.5, [0; 9]),
+            (2.0, [0, 1, 2, 2, 2, 2, 2, 2, 2]),
+            (9.0, [0, 1, 2, 3, 4, 5, 6, 7, 7]),
+            (10.0, [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        ] {
+            let mut extract = preview_extract("preview.mkv");
+            extract.media.as_mut().unwrap().duration_s = Some(duration);
+            let original = Capture::plan(&extract, Some(160), None, false).unwrap();
+            let original = original.capture_plan();
+            let shared = Capture::plan(&extract, Some(160), None, true).unwrap();
+            let plan = shared.capture_plan();
+            assert_eq!(original.slot_windows(), &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(plan.slot_windows(), &expected);
+            assert_eq!(plan.windows().len(), expected[8] + 1);
+            assert_eq!(plan.schedules().len(), plan.windows().len());
+            assert_eq!(plan.labels(), original.labels());
+            assert_eq!(plan.grid_dimensions(3), (852, 480));
+            for (slot, window) in expected.into_iter().enumerate() {
+                assert!(plan.slots_for_window(window).contains(&slot));
+                assert_eq!(
+                    plan.windows()[window].start_s(),
+                    original.windows()[slot].start_s()
+                );
+            }
+            if duration < 1.5 {
+                assert_eq!(plan.windows()[0].start_s(), duration - 1.5);
+            }
+        }
     }
 
     #[test]
@@ -1189,7 +1240,8 @@ mod tests {
     #[cfg(not(feature = "in-process-decode"))]
     #[test]
     fn explicit_libav_policy_fails_fast_without_the_optional_build_feature() {
-        let capture = Capture::plan(&preview_extract("preview.mkv"), Some(160), None, 0).unwrap();
+        let capture =
+            Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
 
         let error = capture
             .start(CaptureBackendPolicy::Libav, false)
@@ -1205,7 +1257,8 @@ mod tests {
     #[cfg(not(all(target_os = "macos", feature = "in-process-decode")))]
     #[test]
     fn explicit_videotoolbox_policy_fails_fast_without_macos_feature_support() {
-        let capture = Capture::plan(&preview_extract("preview.mkv"), Some(160), None, 0).unwrap();
+        let capture =
+            Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
 
         let error = capture
             .start(CaptureBackendPolicy::VideoToolbox, false)
@@ -1223,7 +1276,7 @@ mod tests {
     fn libav_policy_skips_unsupported_codecs_before_starting_an_attempt() {
         let mut extract = preview_extract("preview.mkv");
         extract.media.as_mut().unwrap().codec = Some("vp9".to_owned());
-        let capture = Capture::plan(&extract, Some(160), None, 0).unwrap();
+        let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
 
         let error = capture
             .start(CaptureBackendPolicy::Libav, false)
@@ -1241,7 +1294,7 @@ mod tests {
     fn videotoolbox_policy_skips_unsupported_codecs_before_creating_a_device() {
         let mut extract = preview_extract("preview.mkv");
         extract.media.as_mut().unwrap().codec = Some("vp9".to_owned());
-        let capture = Capture::plan(&extract, Some(160), None, 0).unwrap();
+        let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
 
         let error = capture
             .start(CaptureBackendPolicy::VideoToolbox, false)
@@ -1257,7 +1310,8 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "in-process-decode"))]
     #[test]
     fn macos_auto_prefers_videotoolbox_before_software_and_ffmpeg() {
-        let capture = Capture::plan(&preview_extract("preview.mkv"), Some(160), None, 0).unwrap();
+        let capture =
+            Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
 
         assert_eq!(
             capture.candidates(CaptureBackendPolicy::Auto),
@@ -1280,7 +1334,8 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "in-process-decode"))]
     #[test]
     fn macos_auto_retries_videotoolbox_then_libav_before_ffmpeg() {
-        let capture = Capture::plan(&preview_extract("preview.mkv"), Some(160), None, 0).unwrap();
+        let capture =
+            Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
         let started = RefCell::new(Vec::new());
 
         let result = execute_backend_candidates(
@@ -1333,7 +1388,8 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "in-process-decode"))]
     #[test]
     fn macos_auto_skips_media_capability_failures_without_disabling_later_attempts() {
-        let capture = Capture::plan(&preview_extract("preview.mkv"), Some(160), None, 0).unwrap();
+        let capture =
+            Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
         let started = RefCell::new(Vec::new());
 
         for media_index in 0..2 {
@@ -1379,7 +1435,8 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "in-process-decode"))]
     #[test]
     fn macos_auto_retries_videotoolbox_for_later_media_after_runtime_failure() {
-        let capture = Capture::plan(&preview_extract("preview.mkv"), Some(160), None, 0).unwrap();
+        let capture =
+            Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
         let started = RefCell::new(Vec::new());
 
         for media_index in 0..2 {
@@ -1423,7 +1480,8 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "in-process-decode"))]
     #[test]
     fn macos_auto_releases_each_failed_attempt_before_starting_the_next_backend() {
-        let capture = Capture::plan(&preview_extract("preview.mkv"), Some(160), None, 0).unwrap();
+        let capture =
+            Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
         let resource_is_live = Cell::new(false);
         let started = RefCell::new(Vec::new());
 
@@ -1476,7 +1534,7 @@ mod tests {
     fn auto_skips_unsupported_codecs_before_its_in_process_attempts() {
         let mut extract = preview_extract("preview.mkv");
         extract.media.as_mut().unwrap().codec = Some("vp9".to_owned());
-        let capture = Capture::plan(&extract, Some(160), None, 0).unwrap();
+        let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
         let started = RefCell::new(Vec::new());
         let expected = capture.candidates(CaptureBackendPolicy::Auto).to_vec();
 
@@ -1514,7 +1572,7 @@ mod tests {
         let mut extract = preview_extract("sample/input.mkv");
         extract.number = 1;
         extract.vfilter = Some("trim=end_frame=1".to_owned());
-        let capture = Capture::plan(&extract, Some(160), None, 0).unwrap();
+        let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
         let stream = capture.start(CaptureBackendPolicy::Ffmpeg, false).unwrap();
         let first = stream.recv().unwrap();
         for index in 1..stream.plan().capture_frames() {
@@ -1529,7 +1587,7 @@ mod tests {
     #[ignore = "requires FFmpeg and the representative Preview input"]
     fn ffmpeg_capture_stream_emits_complete_preview_frames_and_authority() {
         let capture =
-            Capture::plan(&preview_extract("sample/input.mkv"), Some(160), None, 0).unwrap();
+            Capture::plan(&preview_extract("sample/input.mkv"), Some(160), None, false).unwrap();
         let stream = capture.start(CaptureBackendPolicy::Ffmpeg, true).unwrap();
         let plan = stream.plan();
         let capture_count = plan.capture_count();

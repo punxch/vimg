@@ -195,7 +195,7 @@ impl Vcs {
             &self.args,
             self.capture_height,
             self.capture_width,
-            self.args.threads,
+            cfg!(windows) && is_in_process_preview_profile(&self, is_jpg, is_webp),
         )?;
         let plan = capture.capture_plan();
         let labels = plan.labels().to_vec();
@@ -250,8 +250,10 @@ impl Vcs {
         let encoder_tail = attempt.encoder_tail;
         let prepared_authority = if let Some(mut authority) = attempt.authority.take() {
             for capture in attempt.capture_completion.authority {
-                for (animation_index, source) in capture.frames.iter().enumerate() {
-                    authority.record(animation_index, capture.capture_index, source);
+                for slot in plan.slots_for_window(capture.capture_index) {
+                    for (animation_index, source) in capture.frames.iter().enumerate() {
+                        authority.record(animation_index, slot, source);
+                    }
                 }
             }
             Some(authority.prepare(command::AuthorityProfile {
@@ -973,7 +975,7 @@ fn write_stream_frames(
                     )
                     .into());
             }
-            if frame.capture_index >= plan.capture_count() {
+            if frame.capture_index >= plan.windows().len() {
                 return Err(stream
                     .attempt_failure(
                         "validation",
@@ -986,7 +988,7 @@ fn write_stream_frames(
             }
             let captures = pending
                 .entry(frame.animation_index)
-                .or_insert_with(|| (0..plan.capture_count()).map(|_| None).collect());
+                .or_insert_with(|| (0..plan.windows().len()).map(|_| None).collect());
             if captures[frame.capture_index].is_some() {
                 return Err(stream
                     .attempt_failure(
@@ -1008,10 +1010,11 @@ fn write_stream_frames(
             .checkpoint()
             .map_err(command::CaptureAttemptError::fatal)?;
         let captures = pending.remove(&expected_frame).unwrap();
-        let images: Vec<_> = captures
+        let images: Vec<_> = plan
+            .slot_windows()
             .iter()
-            .map(|frame| {
-                frame
+            .map(|&window| {
+                captures[window]
                     .as_ref()
                     .expect("complete frame was checked above")
                     .image
@@ -1260,7 +1263,7 @@ mod tests {
         ] {
             let vcs = preview_auto_vcs();
             let capture =
-                command::Capture::plan(&vcs.args, vcs.capture_height, vcs.capture_width, 0)
+                command::Capture::plan(&vcs.args, vcs.capture_height, vcs.capture_width, false)
                     .unwrap();
             let started = RefCell::new(Vec::new());
             let selected = execute_vcs_backend_candidates(&vcs, &capture, |backend| {
