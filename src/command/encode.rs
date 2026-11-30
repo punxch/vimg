@@ -30,12 +30,7 @@ use std::{
 pub(crate) struct InProcessAvifEncoder {
     sender: Option<SyncSender<RgbImage>>,
     worker: Option<JoinHandle<anyhow::Result<()>>>,
-    #[cfg(all(test, windows))]
-    gate: TestEncoderGate,
 }
-
-#[cfg(all(test, windows))]
-type TestEncoderGate = std::sync::Arc<std::sync::Mutex<Option<super::native_drain::EncoderGate>>>;
 
 impl InProcessAvifEncoder {
     pub(crate) fn start(
@@ -53,21 +48,17 @@ impl InProcessAvifEncoder {
         let state = EncoderState::new(path, width, height, fps as i32, crf, preset)?;
         let (sender, receiver) = sync_channel::<RgbImage>(2);
         #[cfg(all(test, windows))]
-        let gate = TestEncoderGate::default();
-        #[cfg(all(test, windows))]
-        let worker_gate = gate.clone();
+        let gate = super::native_drain::testing::ENCODER_EOF.take();
         let worker = thread::spawn(move || {
             state.run(
                 receiver,
                 #[cfg(all(test, windows))]
-                worker_gate,
+                gate,
             )
         });
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
-            #[cfg(all(test, windows))]
-            gate,
         })
     }
 
@@ -95,10 +86,6 @@ impl InProcessAvifEncoder {
         &mut self,
         run: &super::native_drain::NativeRun,
     ) -> anyhow::Result<Option<JoinHandle<anyhow::Result<()>>>> {
-        #[cfg(test)]
-        {
-            *self.gate.lock().unwrap() = run.encoder_gate.lock().unwrap().take();
-        }
         self.sender.take();
         let thread = self
             .worker
@@ -240,15 +227,14 @@ impl EncoderState {
     fn run(
         mut self,
         receiver: Receiver<RgbImage>,
-        #[cfg(all(test, windows))] gate: TestEncoderGate,
+        #[cfg(all(test, windows))] gate: Option<super::native_drain::testing::Gate>,
     ) -> anyhow::Result<()> {
         for (pts, grid) in receiver.iter().enumerate() {
             self.feed(&grid, pts as i64)?;
         }
         #[cfg(all(test, windows))]
-        if let Some(gate) = gate.lock().unwrap().take() {
-            let _ = gate.entered.send(());
-            let _ = gate.release.recv();
+        if let Some(gate) = gate {
+            gate.wait();
         }
         self.encoder.send_eof()?;
         // The muxer rewrote the stream time base to its track timescale
@@ -314,6 +300,36 @@ impl EncoderState {
         Ok(())
     }
 }
+
+// Exercise the production encoder choice in a clean child if the calling
+// shell selected the subprocess encoder. Other parallel tests keep their env.
+#[cfg(test)]
+macro_rules! native_test {
+    (fn $name:ident() $body:block) => {
+        #[test]
+        fn $name() {
+            if std::env::var_os("VIMG_SUBPROCESS_ENCODER").is_some() {
+                let full = concat!(module_path!(), "::", stringify!($name));
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .env_remove("VIMG_SUBPROCESS_ENCODER")
+                    .args(["--exact", full.split_once("::").unwrap().1])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+            $body
+        }
+    };
+}
+#[cfg(test)]
+pub(super) use native_test;
 
 #[cfg(test)]
 mod tests {

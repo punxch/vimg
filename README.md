@@ -143,7 +143,10 @@ checkpoint. On Windows with one service worker, a cancelled native preview
 that has submitted all frames can finish SVT-AV1 cleanup in the background.
 The next preview can start one libav sampling window while the old encoder
 drains. Selecting the same cache again during cleanup schedules a fresh run
-after the old temporary file has been removed. A job that has already
+after the old temporary file has been removed. A Windows sharing conflict
+delays cleanup. If deletion fails permanently, waiting renders receive
+`failed` with the temporary path in the error. Removing that path lets the
+service resume rendering on the next request. A job that has already
 started publishing finishes installing its AVIF and manifest. Shared requests from other
 instances and ordinary requests without `latest` remain intact; `gridthumb send`
 keeps its batch behavior. Interactive interest and cancellation use the DDS

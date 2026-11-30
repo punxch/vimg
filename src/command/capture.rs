@@ -421,6 +421,10 @@ impl CaptureAttemptError {
 
 impl From<CaptureBackendFailure> for CaptureAttemptError {
     fn from(error: CaptureBackendFailure) -> Self {
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if error.reason.is::<super::native_drain::CleanupFailure>() {
+            return Self::Fatal(error.reason);
+        }
         Self::Backend(error)
     }
 }

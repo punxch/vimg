@@ -322,7 +322,18 @@ impl Scheduler {
         }
 
         // Keep the running job and evict the oldest job that has not started.
-        if state.jobs.len() >= MAX_JOBS {
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        let reserved_elsewhere = state.jobs.len() == MAX_JOBS - 1
+            && state
+                .native_drain
+                .as_ref()
+                .and_then(|drain| drain.reserved_key())
+                .is_some_and(|key| key != job.cache && !state.jobs.contains(&key));
+        #[cfg(not(all(windows, feature = "in-process-decode")))]
+        let reserved_elsewhere = false;
+        // A terminal cleanup error can outlive its delivery and still owns
+        // one admission slot until the temporary path has disappeared.
+        if state.jobs.len() + usize::from(reserved_elsewhere) >= MAX_JOBS {
             if let Some(evicted) = state.queued.pop_front() {
                 state.jobs.remove(&evicted.cache);
                 state.subscribers.remove(&evicted.cache);
@@ -737,7 +748,20 @@ fn complete_job(
     publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> ServiceCompletion {
     let control = Arc::clone(&scheduler.state.lock().unwrap().active[&job.cache]);
-    let outcome = if cache_is_current(job, capture_backend) {
+    let cached = cache_is_current(job, capture_backend);
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    let cleanup_error = control
+        .native
+        .as_ref()
+        .and_then(|run| run.failure())
+        .filter(|fault| fault.key == job.cache || !cached)
+        .map(|fault| fault.to_string());
+    #[cfg(not(all(windows, feature = "in-process-decode")))]
+    let cleanup_error = None;
+    let outcome = if let Some(reason) = cleanup_error {
+        eprintln!("[serve] Error: {}: {reason}", job.file_name());
+        ServiceJobOutcome::Failed(reason)
+    } else if cached {
         ServiceJobOutcome::Reused
     } else {
         match run_capture(capture_backend, &control) {

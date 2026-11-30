@@ -297,6 +297,8 @@ pub(super) fn start(
             proto_for_worker.dump_slots = plan.slots_for_window(window.capture_index());
         }
         let hw_device_for_worker = hw_device.clone();
+        #[cfg(all(test, windows))]
+        let observer = super::native_drain::testing::WINDOW.with_borrow(Clone::clone);
         attempt.workers.push(thread::spawn(move || {
             let result = decode_capture(DecodeRequest {
                 video: &video,
@@ -309,9 +311,17 @@ pub(super) fn start(
                 cancelled: &sender.ready.cancelled,
                 proto: proto_for_worker,
                 hw_device: hw_device_for_worker,
+                #[cfg(all(test, windows))]
+                observer: observer.as_ref(),
             });
             if let Err(error) = &result {
                 let _ = sender.send(Err(anyhow::anyhow!("libav capture failed: {error:#}")));
+            }
+            #[cfg(all(test, windows))]
+            if let Some(observer) = observer {
+                observer(super::native_drain::testing::Window::Exited(
+                    window.capture_index(),
+                ));
             }
             result
         }));
@@ -521,6 +531,8 @@ impl Drop for LibavCaptureAttempt {
 }
 
 struct DecodeRequest<'a> {
+    #[cfg(all(test, windows))]
+    observer: Option<&'a super::native_drain::testing::Observer>,
     video: &'a std::path::Path,
     capture_index: usize,
     start_s: f32,
@@ -536,6 +548,8 @@ struct DecodeRequest<'a> {
 fn decode_capture(request: DecodeRequest<'_>) -> anyhow::Result<CaptureMetrics> {
     let started = std::time::Instant::now();
     let DecodeRequest {
+        #[cfg(all(test, windows))]
+        observer,
         video,
         capture_index,
         start_s,
@@ -684,6 +698,10 @@ fn decode_capture(request: DecodeRequest<'_>) -> anyhow::Result<CaptureMetrics> 
                 production_scale_filter(&opened, dimensions, time_base, &graph_pix_fmt)?;
             setup_s = setup_started.elapsed().as_secs_f64();
             decode_pipeline = Some((opened, opened_scaler));
+            #[cfg(all(test, windows))]
+            if let Some(observer) = observer {
+                observer(super::native_drain::testing::Window::Opened(capture_index));
+            }
         }
         let (active_decoder, active_scaler) =
             decode_pipeline.as_mut().expect("decoder opened above");

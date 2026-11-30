@@ -1,13 +1,13 @@
 //! A single Windows service worker can overlap its next decoder with the
 //! previous SVT drain. The old job stays in the scheduler until cleanup.
-use super::vcs::TempOutputCleanup;
 use std::{
-    io,
+    fmt, fs, io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     path::{Path, PathBuf},
     ptr,
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 struct Event(OwnedHandle);
@@ -61,40 +61,116 @@ impl Event {
 }
 
 pub(super) struct NativeTail {
-    pub encoder: JoinHandle<anyhow::Result<()>>,
-    pub temporary: TempOutputCleanup,
+    pub encoder: Option<JoinHandle<anyhow::Result<()>>>,
+    pub temporary: PathBuf,
+    #[cfg(test)]
+    pub before_remove: Option<testing::Gate>,
 }
 
-impl NativeTail {
-    fn clean(self) {
-        let _ = self.encoder.join();
-        self.temporary.remove_before_releasing_key();
+#[derive(Clone, Debug)]
+pub(super) struct CleanupFailure {
+    pub key: PathBuf,
+    temporary: PathBuf,
+    reason: String,
+}
+
+impl fmt::Display for CleanupFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot remove {}: {}",
+            self.temporary.display(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for CleanupFailure {}
+
+struct Cleanup {
+    finished: Event,
+    failure: Mutex<Option<CleanupFailure>>,
+}
+
+impl Cleanup {
+    fn clean(&self, key: &Path, tail: NativeTail) {
+        if let Some(encoder) = tail.encoder {
+            let _ = encoder.join();
+        }
+        #[cfg(test)]
+        if let Some(gate) = tail.before_remove {
+            gate.wait();
+        }
+        let mut delay = Duration::from_millis(10);
+        loop {
+            match fs::remove_file(&tail.temporary) {
+                Ok(()) => return,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION.
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                    if delay == Duration::from_millis(10) {
+                        eprintln!(
+                            "[serve] Waiting to remove {}: {e}",
+                            tail.temporary.display()
+                        );
+                    }
+                    thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+                Err(e) => {
+                    let fault = CleanupFailure {
+                        key: key.to_owned(),
+                        temporary: tail.temporary,
+                        reason: e.to_string(),
+                    };
+                    eprintln!("[serve] {fault}");
+                    *self.failure.lock().unwrap() = Some(fault);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn failure(&self) -> Option<CleanupFailure> {
+        // Only the rendering worker checks for recovery. Admission can read
+        // the reservation without waiting for filesystem I/O on this path.
+        let fault = self.failure.lock().unwrap().clone()?;
+        if fs::symlink_metadata(&fault.temporary)
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            self.failure.lock().unwrap().take();
+            return None;
+        }
+        Some(fault)
     }
 }
 
 pub(super) struct NativeDrain {
-    cleaned: Arc<Event>,
+    cleanup: Arc<Cleanup>,
     cancelled: Event,
-    cleanup: mpsc::SyncSender<(PathBuf, NativeTail)>,
+    jobs: mpsc::SyncSender<(PathBuf, NativeTail)>,
 }
 
 impl NativeDrain {
-    pub fn start(release_key: impl Fn(&Path) + Send + 'static) -> io::Result<Arc<Self>> {
-        let cleaned = Arc::new(Event::new(true)?);
+    pub fn start(finish_job: impl Fn(&Path) + Send + 'static) -> io::Result<Arc<Self>> {
+        let cleanup = Arc::new(Cleanup {
+            finished: Event::new(true)?,
+            failure: Mutex::default(),
+        });
         let cancelled = Event::new(false)?;
-        let (cleanup, jobs) = mpsc::sync_channel::<(PathBuf, NativeTail)>(1);
-        let done = Arc::clone(&cleaned);
+        let (jobs, rx) = mpsc::sync_channel::<(PathBuf, NativeTail)>(1);
+        let worker = Arc::clone(&cleanup);
         thread::Builder::new()
             .name("gridthumb-svt-cleanup".into())
             .spawn(move || {
-                for (key, tail) in jobs {
-                    tail.clean();
-                    release_key(&key);
-                    done.set();
+                for (key, tail) in rx {
+                    worker.clean(&key, tail);
+                    finish_job(&key);
+                    worker.finished.set();
                 }
             })?;
         Ok(Arc::new(Self {
-            cleaned,
+            jobs,
             cancelled,
             cleanup,
         }))
@@ -105,13 +181,18 @@ impl NativeDrain {
         self.cancelled.reset();
         NativeRun {
             drain: Arc::clone(self),
-            previous: !self.cleaned.is_set(),
+            previous: !self.cleanup.finished.is_set(),
             tail: Mutex::default(),
-            #[cfg(test)]
-            encoder_gate: Mutex::default(),
-            #[cfg(test)]
-            waiting_for_cleanup: Mutex::default(),
         }
+    }
+
+    pub fn reserved_key(&self) -> Option<PathBuf> {
+        self.cleanup
+            .failure
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|fault| fault.key.clone())
     }
 }
 
@@ -119,17 +200,6 @@ pub(super) struct NativeRun {
     drain: Arc<NativeDrain>,
     previous: bool,
     tail: Mutex<Option<NativeTail>>,
-    #[cfg(test)]
-    pub encoder_gate: Mutex<Option<EncoderGate>>,
-    #[cfg(test)]
-    pub waiting_for_cleanup: Mutex<Option<mpsc::Sender<()>>>,
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-pub(super) struct EncoderGate {
-    pub entered: mpsc::Sender<()>,
-    pub release: mpsc::Receiver<()>,
 }
 
 impl NativeRun {
@@ -143,15 +213,21 @@ impl NativeRun {
         self.previous
     }
 
+    pub fn failure(&self) -> Option<CleanupFailure> {
+        self.drain.cleanup.failure()
+    }
+
     pub fn wait_for_previous(&self) -> anyhow::Result<()> {
-        #[cfg(test)]
-        if let Some(waiting) = self.waiting_for_cleanup.lock().unwrap().take() {
-            let _ = waiting.send(());
-        }
         anyhow::ensure!(
-            !self.drain.cancelled.wait_or(&self.drain.cleaned.0)?,
+            !self
+                .drain
+                .cancelled
+                .wait_or(&self.drain.cleanup.finished.0)?,
             "preview cancelled"
         );
+        if let Some(failure) = self.failure() {
+            return Err(failure.into());
+        }
         Ok(())
     }
 
@@ -172,12 +248,49 @@ impl NativeRun {
         let Some(tail) = self.tail.lock().unwrap().take() else {
             return false;
         };
-        self.drain.cleaned.reset();
-        if let Err(error) = self.drain.cleanup.send((key.to_owned(), tail)) {
-            error.0.1.clean();
-            self.drain.cleaned.set();
+        self.drain.cleanup.finished.reset();
+        if let Err(error) = self.drain.jobs.send((key.to_owned(), tail)) {
+            self.drain.cleanup.clean(key, error.0.1);
+            self.drain.cleanup.finished.set();
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+pub(super) mod testing {
+    use std::{
+        cell::RefCell,
+        sync::{Arc, mpsc},
+    };
+
+    pub struct Gate {
+        pub entered: mpsc::Sender<()>,
+        pub release: mpsc::Receiver<()>,
+    }
+
+    impl Gate {
+        pub fn wait(self) {
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Window {
+        Opened(usize),
+        Exited(usize),
+    }
+
+    pub type Observer = Arc<dyn Fn(Window) + Send + Sync>;
+
+    // Installed on the rendering test thread only. Each real decoder gets
+    // its own observer before it starts, including when jobs run concurrently.
+    thread_local! {
+        pub static ENCODER_EOF: RefCell<Option<Gate>> = const { RefCell::new(None) };
+        pub static BEFORE_PUBLISH: RefCell<Option<Gate>> = const { RefCell::new(None) };
+        pub static BEFORE_REMOVE: RefCell<Option<Gate>> = const { RefCell::new(None) };
+        pub static WINDOW: RefCell<Option<Observer>> = const { RefCell::new(None) };
     }
 }

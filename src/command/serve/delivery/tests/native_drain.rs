@@ -1,40 +1,131 @@
 use super::*;
+use crate::command::encode::native_test;
 use crate::command::{
-    MediaDescriptor,
+    MediaDescriptor, Serve,
     frame_schedule::Rational,
-    native_drain::EncoderGate,
+    native_drain::testing::{self, Gate, Window},
     serve::{CANCEL_EVENT, notify_yazi, vcs_for_job},
 };
 use clap::Parser;
-use std::{path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{
+    collections::HashMap, os::windows::fs::OpenOptionsExt, path::PathBuf, sync::Arc, thread,
+    time::Duration,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
-const POLICY: CaptureBackendPolicy = CaptureBackendPolicy::Libav;
+const QUIET: Duration = Duration::from_millis(200);
+
+fn gate() -> (Gate, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, at_gate) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    (
+        Gate {
+            entered,
+            release: wait,
+        },
+        at_gate,
+        release,
+    )
+}
+
+#[derive(Default)]
+struct Hooks {
+    eof: Option<Gate>,
+    before_publish: Option<Gate>,
+    before_remove: Option<Gate>,
+    removed_before_render: Option<PathBuf>,
+}
 
 struct Service {
     scheduler: Arc<Scheduler>,
     root: PathBuf,
+    hooks: Arc<Mutex<HashMap<PathBuf, Hooks>>>,
+    rendered: mpsc::Receiver<PathBuf>,
+    completed: mpsc::Receiver<(PathBuf, ServiceCompletion)>,
+    windows: mpsc::Receiver<(PathBuf, Window)>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Service {
-    fn new() -> Self {
-        let scheduler = crate::command::Serve::try_parse_from(["serve"])
-            .unwrap()
-            .scheduler();
+    fn new(args: &[&str]) -> Self {
+        let serve = Serve::try_parse_from(args).unwrap();
+        let policy = serve.capture_backend;
+        let scheduler = serve.scheduler();
         let root = temporary_test_dir("native-drain");
-        // 2 s of 32x32 H.264 at 20 fps, with a 1/1000 Matroska time base.
         fs::write(
             root.join("video.mkv"),
             include_bytes!("../../../../../tests/fixtures/preview-drain.mkv"),
         )
         .unwrap();
-        Self { scheduler, root }
+        let jobs = Arc::clone(&scheduler);
+        let hooks = Arc::new(Mutex::new(HashMap::<PathBuf, Hooks>::new()));
+        let worker_hooks = Arc::clone(&hooks);
+        let stop = root.join("stop");
+        let (start, rendered) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        let (window, windows) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            loop {
+                let job = jobs.next();
+                if job.cache == stop {
+                    return;
+                }
+                let result = complete_job(
+                    &jobs,
+                    &job,
+                    policy,
+                    |backend, control| {
+                        let hooks = worker_hooks
+                            .lock()
+                            .unwrap()
+                            .remove(&job.cache)
+                            .unwrap_or_default();
+                        if let Some(old) = hooks.removed_before_render {
+                            assert!(
+                                fs::symlink_metadata(old)
+                                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                                "same-key render started before its old temporary file was removed"
+                            );
+                        }
+                        testing::ENCODER_EOF.set(hooks.eof);
+                        testing::BEFORE_PUBLISH.set(hooks.before_publish);
+                        testing::BEFORE_REMOVE.set(hooks.before_remove);
+                        let key = job.cache.clone();
+                        let window = window.clone();
+                        testing::WINDOW.set(Some(Arc::new(move |event| {
+                            let _ = window.send((key.clone(), event));
+                        })));
+                        let _ = start.send(job.cache.clone());
+                        // The fixture is 2 s of 32x32 H.264 at 20 fps.
+                        let media = MediaDescriptor {
+                            duration_s: Some(2.0),
+                            width: Some(32),
+                            height: Some(32),
+                            codec: Some("h264".into()),
+                            source_time_base: Some(Rational::new(1, 1000)),
+                        };
+                        vcs_for_job(&job.file, &job.cache, Some(&media), backend)
+                            .run_with_control(control)
+                    },
+                    || publish_manifest(&job, policy),
+                );
+                let _ = done.send((job.cache, result));
+            }
+        });
+        Self {
+            scheduler,
+            root,
+            hooks,
+            rendered,
+            completed,
+            windows,
+            worker: Some(worker),
+        }
     }
 
     fn job(&self, name: &str) -> Job {
         Job::from_value(&serde_json::json!({
-            "file": self.root.join("video.mkv"),
-            "cache": self.root.join(name)
+            "file": self.root.join("video.mkv"), "cache": self.root.join(name)
         }))
         .unwrap()
     }
@@ -55,58 +146,78 @@ impl Service {
         .unwrap();
     }
 
-    fn render(
-        &self,
-        expected: &Job,
-        gate: Option<EncoderGate>,
-        waiting: Option<mpsc::Sender<()>>,
-    ) -> mpsc::Receiver<ServiceCompletion> {
-        let scheduler = self.scheduler.clone();
-        let cache = expected.cache.clone();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let job = scheduler.next();
-            assert_eq!(job.cache, cache);
-            let result = complete_job(
-                &scheduler,
-                &job,
-                POLICY,
-                |backend, control| {
-                    let run = control.native.as_ref().unwrap();
-                    *run.encoder_gate.lock().unwrap() = gate;
-                    *run.waiting_for_cleanup.lock().unwrap() = waiting;
-                    let media = MediaDescriptor {
-                        duration_s: Some(2.0),
-                        width: Some(32),
-                        height: Some(32),
-                        codec: Some("h264".into()),
-                        source_time_base: Some(Rational::new(1, 1000)),
-                    };
-                    vcs_for_job(&job.file, &job.cache, Some(&media), backend)
-                        .run_with_control(control)
-                },
-                || publish_manifest(&job, POLICY),
-            );
-            let _ = tx.send(result);
-        });
-        rx
+    fn pause(&self, job: &Job, after_exit: bool) -> mpsc::Sender<()> {
+        let (point, entered, release) = gate();
+        let mut hooks = self.hooks.lock().unwrap();
+        let hook = hooks.entry(job.cache.clone()).or_default();
+        if after_exit {
+            hook.before_publish = Some(point);
+        } else {
+            hook.eof = Some(point);
+        }
+        drop(hooks);
+        self.submit(job, "12", 1);
+        entered.recv_timeout(TIMEOUT).unwrap();
+        self.expect_render(job);
+        release
     }
 
-    fn at_encoder_eof(&self, job: &Job) -> (mpsc::Sender<()>, mpsc::Receiver<ServiceCompletion>) {
-        let (entered, at_eof) = mpsc::channel();
-        let (release, gate) = mpsc::channel();
-        let result = self.render(
-            job,
-            Some(EncoderGate {
-                entered,
-                release: gate,
-            }),
-            None,
+    fn expect_render(&self, job: &Job) {
+        assert_eq!(self.rendered.recv_timeout(TIMEOUT).unwrap(), job.cache);
+    }
+
+    fn completion(&self, job: &Job) -> ServiceCompletion {
+        let (cache, result) = self.completed.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(cache, job.cache);
+        result
+    }
+
+    fn cancelled(&self, job: &Job) {
+        let result = self.completion(job);
+        assert_eq!(result.outcome, ServiceJobOutcome::Cancelled);
+        assert!(result.subscribers.is_empty() && result.delivery_numbers.is_empty());
+    }
+
+    fn delivered(&self, job: &Job, sender: &str, number: u64, failed: bool) {
+        let result = self.completion(job);
+        let (event, receipt) = if failed {
+            assert!(
+                matches!(&result.outcome, ServiceJobOutcome::Failed(reason) if reason.contains("cannot remove")),
+                "{:?}",
+                result.outcome
+            );
+            ("gridthumb-avif-failed", "failed")
+        } else {
+            assert_eq!(result.outcome, ServiceJobOutcome::Published);
+            ("gridthumb-avif-ready", "ready")
+        };
+        assert_eq!(
+            result.delivery_numbers,
+            HashMap::from([(sender.to_owned(), number)])
         );
-        at_eof
-            .recv_timeout(TIMEOUT)
-            .expect("all grids reached the native encoder");
-        (release, result)
+        let mut notifications = Vec::new();
+        notify_yazi(job, &result, |receiver, event, json| {
+            let body: serde_json::Value = serde_json::from_str(json)?;
+            assert_eq!(body["cache"], serde_json::json!(job.cache));
+            assert_eq!(body["session"], session());
+            notifications.push((
+                receiver.to_owned(),
+                event.to_owned(),
+                body["request_id"].as_u64(),
+            ));
+            Ok(())
+        });
+        assert_eq!(
+            notifications,
+            [(sender.to_owned(), event.to_owned(), Some(number))]
+        );
+        assert_eq!(
+            request(&self.scheduler, job, sender, number, false),
+            receipt
+        );
+        let source = source_descriptor(&fs::metadata(&job.file).unwrap()).unwrap();
+        assert_eq!(job.cache.is_file(), !failed);
+        assert_eq!(manifest_path(&job.cache, &source).is_file(), !failed);
     }
 
     fn temporary_outputs(&self) -> Vec<PathBuf> {
@@ -121,156 +232,206 @@ impl Service {
             })
             .collect()
     }
+
+    fn window(&self, job: &Job, event: Window) {
+        assert_eq!(
+            self.windows.recv_timeout(TIMEOUT).unwrap(),
+            (job.cache.clone(), event)
+        );
+    }
+
+    fn discard_finished_windows(&self, job: &Job) {
+        for (key, _) in self.windows.try_iter() {
+            assert_eq!(key, job.cache);
+        }
+    }
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
+        self.scheduler.submit(self.job("stop"));
+        if !thread::panicking() {
+            self.worker.take().unwrap().join().unwrap();
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
 
-fn assert_cancelled(result: &mpsc::Receiver<ServiceCompletion>) {
-    let result = result
-        .recv_timeout(TIMEOUT)
-        .expect("cancelled worker remained occupied");
-    assert_eq!(result.outcome, ServiceJobOutcome::Cancelled);
-    assert!(result.subscribers.is_empty() && result.delivery_numbers.is_empty());
+fn assert_quiet<T>(rx: &mpsc::Receiver<T>) {
+    assert!(matches!(
+        rx.recv_timeout(QUIET),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }
 
-fn assert_ready(job: &Job, result: mpsc::Receiver<ServiceCompletion>, sender: &str, number: u64) {
-    let result = result.recv_timeout(TIMEOUT).unwrap();
-    assert_eq!(result.outcome, ServiceJobOutcome::Published);
-    assert_eq!(
-        result.delivery_numbers,
-        std::collections::HashMap::from([(sender.to_owned(), number)])
-    );
-    let mut notifications = Vec::new();
-    notify_yazi(job, &result, |receiver, event, json| {
-        let body: serde_json::Value = serde_json::from_str(json)?;
-        notifications.push((
-            receiver.to_owned(),
-            event.to_owned(),
-            body["request_id"].as_u64(),
-        ));
-        Ok(())
-    });
-    assert_eq!(
-        notifications,
-        [(
-            sender.to_owned(),
-            "gridthumb-avif-ready".to_owned(),
-            Some(number)
-        )]
-    );
-    assert!(job.cache.is_file());
-    let source = source_descriptor(&fs::metadata(&job.file).unwrap()).unwrap();
-    assert!(manifest_path(&job.cache, &source).is_file());
-}
-
-#[test]
-fn multiple_workers_and_explicit_ffmpeg_keep_synchronous_cleanup() {
-    for args in [
-        ["serve", "--jobs", "2"],
-        ["serve", "--capture-backend", "ffmpeg"],
-    ] {
-        let scheduler = crate::command::Serve::try_parse_from(args)
-            .unwrap()
-            .scheduler();
-        assert!(scheduler.state.lock().unwrap().native_drain.is_none());
+native_test! {
+    fn multiple_workers_and_explicit_ffmpeg_keep_synchronous_cleanup() {
+        for args in [["serve", "--jobs", "2"], ["serve", "--capture-backend", "ffmpeg"]] {
+            let service = Service::new(&args);
+            let job = service.job("sync.avif");
+            let release = service.pause(&job, false);
+            service.cancel(&job, "12", 1);
+            assert_quiet(&service.completed);
+            drop(release);
+            service.cancelled(&job);
+            assert!(service.temporary_outputs().is_empty());
+        }
     }
 }
 
-#[test]
-fn shared_native_encoder_finishes_for_the_remaining_subscriber() {
-    let service = Service::new();
-    let job = service.job("shared.avif");
-    service.submit(&job, "12", 17);
-    let (release, result) = service.at_encoder_eof(&job);
-    service.submit(&job, "34", 42);
-    service.cancel(&job, "12", 17);
-    assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    drop(release);
-    assert_ready(&job, result, "34", 42);
-    assert_eq!(
-        request(&service.scheduler, &job, "12", 17, false),
-        "cancelled"
-    );
-    assert!(service.temporary_outputs().is_empty());
+native_test! {
+    fn shared_native_encoder_finishes_for_the_remaining_subscriber() {
+        let service = Service::new(&["serve"]);
+        let job = service.job("shared.avif");
+        let release = service.pause(&job, false);
+        service.submit(&job, "34", 42);
+        service.cancel(&job, "12", 1);
+        drop(release);
+        service.delivered(&job, "34", 42, false);
+        assert_eq!(request(&service.scheduler, &job, "12", 1, false), "cancelled");
+        assert_quiet(&service.rendered);
+        assert!(service.temporary_outputs().is_empty());
+    }
 }
 
-#[test]
-fn native_drain_reserves_the_cache_until_cleanup_then_runs_one_reselection() {
-    let service = Service::new();
+fn check_reselection(after_exit: bool) {
+    let service = Service::new(&["serve"]);
     let job = service.job("same.avif");
-    service.submit(&job, "12", 1);
-    let (release, result) = service.at_encoder_eof(&job);
+    let release = service.pause(&job, after_exit);
     let old = service.temporary_outputs();
     assert_eq!(old.len(), 1);
-    // A Windows reader can keep the temporary AVIF alive after SVT exits.
-    use std::os::windows::fs::OpenOptionsExt;
     let reader = fs::OpenOptions::new()
         .read(true)
         .share_mode(3)
         .open(&old[0])
         .unwrap();
     service.cancel(&job, "12", 1);
-    assert_cancelled(&result);
+    if after_exit {
+        // Both the encoder and capture workers have joined, publication has not begun.
+        drop(release);
+        service.cancelled(&job);
+    } else {
+        service.cancelled(&job);
+        drop(release);
+    }
+    service
+        .hooks
+        .lock()
+        .unwrap()
+        .entry(job.cache.clone())
+        .or_default()
+        .removed_before_render = Some(old[0].clone());
     service.submit(&job, "12", 2);
     service.submit(&job, "12", 3);
-    {
-        let state = service.scheduler.state.lock().unwrap();
-        assert!(state.active.contains_key(&job.cache) && state.jobs.contains(&job.cache));
-        assert!(state.queued.is_empty() && state.reruns.contains_key(&job.cache));
-    }
+    assert_quiet(&service.rendered);
     assert!(old[0].is_file() && !job.cache.exists());
-    let next = service.render(&job, None, None);
-    drop(release);
-    assert!(matches!(
-        next.recv_timeout(Duration::from_millis(200)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
-    assert!(old[0].is_file() && !job.cache.exists());
-    assert!(
-        service
-            .scheduler
-            .state
-            .lock()
-            .unwrap()
-            .reruns
-            .contains_key(&job.cache)
+    assert_eq!(
+        request(&service.scheduler, &job, "12", 3, false),
+        "accepted"
     );
     drop(reader);
-    assert_ready(&job, next, "12", 3);
+    service.expect_render(&job);
+    service.delivered(&job, "12", 3, false);
     assert!(service.temporary_outputs().is_empty());
-    assert!(service.scheduler.state.lock().unwrap().jobs.is_empty());
+    assert_quiet(&service.rendered);
+    assert!(matches!(
+        service.completed.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
 }
 
-#[test]
-fn switching_again_cancels_a_preview_waiting_after_its_first_native_window() {
-    let service = Service::new();
-    let a = service.job("a.avif");
-    let b = service.job("b.avif");
-    let c = service.job("c.avif");
-    service.submit(&a, "12", 1);
-    let (release, result) = service.at_encoder_eof(&a);
-    service.submit(&b, "12", 2);
-    assert_cancelled(&result);
-    let (started, first_window) = mpsc::channel();
-    let middle = service.render(&b, None, Some(started));
-    first_window.recv_timeout(TIMEOUT).unwrap();
-    service.submit(&c, "12", 3);
-    assert_cancelled(&middle);
-    let (started, first_window) = mpsc::channel();
-    let last = service.render(&c, None, Some(started));
-    first_window.recv_timeout(TIMEOUT).unwrap();
-    assert!(matches!(
-        last.recv_timeout(Duration::from_millis(200)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
-    assert_eq!(service.temporary_outputs().len(), 1);
-    assert!(!a.cache.exists() && !b.cache.exists() && !c.cache.exists());
-    drop(release);
-    assert_ready(&c, last, "12", 3);
-    assert!(service.temporary_outputs().is_empty());
-    assert!(!a.cache.exists() && !b.cache.exists());
+native_test! {
+    fn native_drain_reserves_the_cache_until_cleanup_then_runs_one_reselection() {
+        check_reselection(false);
+    }
+}
+native_test! {
+    fn withdrawal_after_encoder_exit_keeps_key_until_file_is_removed() {
+        check_reselection(true);
+    }
+}
+
+native_test! {
+    fn switching_again_cancels_a_preview_waiting_after_its_first_native_window() {
+        let service = Service::new(&["serve"]);
+        let a = service.job("a.avif");
+        let b = service.job("b.avif");
+        let c = service.job("c.avif");
+        let release = service.pause(&a, false);
+        service.submit(&b, "12", 2);
+        service.cancelled(&a);
+        // A capture may have emitted its exit events while the encoder was gated.
+        loop {
+            let (key, event) = service.windows.recv_timeout(TIMEOUT).unwrap();
+            if key == b.cache { assert_eq!(event, Window::Opened(0)); break; }
+            assert_eq!(key, a.cache);
+        }
+        assert_quiet(&service.windows);
+        service.submit(&c, "12", 3);
+        service.window(&b, Window::Exited(0));
+        service.window(&c, Window::Opened(0));
+        service.cancelled(&b);
+        assert_quiet(&service.windows);
+        assert_eq!(service.temporary_outputs().len(), 1);
+        drop(release);
+        service.delivered(&c, "12", 3, false);
+        let mut remaining: Vec<_> = service.windows.try_iter().filter_map(|(key, event)| {
+            assert_eq!(key, c.cache);
+            match event { Window::Opened(i) => Some(i), Window::Exited(_) => None }
+        }).collect();
+        remaining.sort_unstable();
+        assert_eq!(remaining, [1, 2]);
+        assert!(service.temporary_outputs().is_empty());
+        assert!(!a.cache.exists() && !b.cache.exists());
+    }
+}
+
+native_test! {
+    fn permanent_cleanup_error_fails_waiters_until_the_old_path_disappears() {
+        let service = Service::new(&["serve"]);
+        let warm = service.job("cached.avif");
+        service.submit(&warm, "56", 1);
+        service.expect_render(&warm);
+        service.delivered(&warm, "56", 1, false);
+        service.discard_finished_windows(&warm);
+        let a = service.job("a.avif");
+        let b = service.job("b.avif");
+        let (before_remove, at_remove, allow_remove) = gate();
+        service.hooks.lock().unwrap().entry(a.cache.clone()).or_default().before_remove = Some(before_remove);
+        let release = service.pause(&a, true);
+        let old = service.temporary_outputs().pop().unwrap();
+        service.cancel(&a, "12", 1);
+        drop(release);
+        service.cancelled(&a);
+        at_remove.recv_timeout(TIMEOUT).unwrap();
+        // Windows cannot unlink a nonempty directory. Exercise a real
+        // non-sharing deletion error without changing the caller's ACLs.
+        fs::remove_file(&old).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("occupied"), b"x").unwrap();
+        service.discard_finished_windows(&a);
+        service.submit(&a, "12", 2);
+        service.submit(&b, "34", 1);
+        service.expect_render(&b);
+        service.window(&b, Window::Opened(0));
+        drop(allow_remove);
+        service.delivered(&b, "34", 1, true);
+        service.delivered(&a, "12", 2, true);
+        service.window(&b, Window::Exited(0));
+        service.submit(&a, "12", 3);
+        service.delivered(&a, "12", 3, true);
+        let miss = service.job("miss.avif");
+        service.submit(&miss, "34", 2);
+        service.delivered(&miss, "34", 2, true);
+        service.submit(&warm, "56", 2);
+        assert_eq!(service.completion(&warm).outcome, ServiceJobOutcome::Reused);
+        assert_eq!(request(&service.scheduler, &warm, "56", 2, false), "ready");
+        assert_quiet(&service.rendered);
+        assert!(old.is_dir());
+        fs::remove_file(old.join("occupied")).unwrap();
+        fs::remove_dir(old).unwrap();
+        service.submit(&a, "12", 4);
+        service.expect_render(&a);
+        service.delivered(&a, "12", 4, false);
+    }
 }

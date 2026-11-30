@@ -375,6 +375,10 @@ impl Vcs {
             None
         };
 
+        #[cfg(all(test, windows, feature = "in-process-decode"))]
+        if let Some(gate) = super::native_drain::testing::BEFORE_PUBLISH.take() {
+            gate.wait();
+        }
         control.begin_publication()?;
         if let Some(prepared_authority) = prepared_authority {
             let publication = OutputPublication::publish(&attempt.temp_output.path, &out_file)?;
@@ -496,47 +500,48 @@ struct StreamTimings {
     encoder_write: Duration,
 }
 
-pub(super) struct TempOutputCleanup {
+struct TempOutputCleanup<'run> {
     path: PathBuf,
     armed: bool,
+    #[cfg_attr(not(all(windows, feature = "in-process-decode")), allow(dead_code))]
+    owner: Option<&'run PreviewRun>,
 }
 
-impl TempOutputCleanup {
+impl TempOutputCleanup<'_> {
     fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+        Self {
+            path,
+            armed: true,
+            owner: None,
+        }
     }
 
     fn disarm(&mut self) {
         self.armed = false;
     }
-
-    #[cfg(all(windows, feature = "in-process-decode"))]
-    pub(super) fn remove_before_releasing_key(mut self) {
-        let mut delay = Duration::from_millis(10);
-        loop {
-            match fs::remove_file(&self.path) {
-                Ok(()) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) => {
-                    if delay == Duration::from_millis(10) {
-                        eprintln!("[serve] Waiting to remove {}: {error}", self.path.display());
-                    }
-                    // A Windows reader can briefly deny delete sharing. Keep
-                    // the cleanup reservation while it still holds the file.
-                    std::thread::sleep(delay);
-                    delay = (delay * 2).min(Duration::from_secs(1));
-                }
-            }
-        }
-        self.disarm();
-    }
 }
 
-impl Drop for TempOutputCleanup {
+impl Drop for TempOutputCleanup<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
+        if !self.armed {
+            return;
         }
+        // The encoder may already have exited when withdrawal wins the
+        // publication race. Its output still belongs to the old reservation.
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if let Some(owner) = self.owner
+            && owner.is_cancelled()
+            && let Some(run) = &owner.native
+        {
+            run.retain(super::native_drain::NativeTail {
+                encoder: None,
+                temporary: std::mem::take(&mut self.path),
+                #[cfg(test)]
+                before_remove: super::native_drain::testing::BEFORE_REMOVE.take(),
+            });
+            return;
+        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -628,8 +633,8 @@ impl Drop for OutputPublication {
     }
 }
 
-struct VcsAttempt {
-    temp_output: TempOutputCleanup,
+struct VcsAttempt<'run> {
+    temp_output: TempOutputCleanup<'run>,
     capture_completion: command::CaptureCompletion,
     stream_timings: StreamTimings,
     encoder_tail: Duration,
@@ -886,12 +891,12 @@ impl Drop for AttemptEncoder {
     }
 }
 
-fn run_vcs_attempt(
+fn run_vcs_attempt<'run>(
     vcs: &Vcs,
     capture: &command::Capture,
     backend: command::CaptureBackendPolicy,
-    context: &VcsAttemptContext,
-) -> Result<VcsAttempt, command::CaptureAttemptError> {
+    context: &VcsAttemptContext<'run>,
+) -> Result<VcsAttempt<'run>, command::CaptureAttemptError> {
     context
         .control
         .checkpoint()
@@ -921,6 +926,8 @@ fn run_vcs_attempt(
         ".{}.{nonce}.tmp.{}",
         context.file_prefix, context.suffix
     )));
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    let mut temp_output = temp_output;
     context.spinner.set_message(format!(
         "Encoding {}",
         sh_escape_filename(&temp_output.path)
@@ -972,15 +979,19 @@ fn run_vcs_attempt(
         && let Some(run) = &context.control.native
         && let GridEncoder::InProcess(native) = &mut encoder
     {
+        temp_output.owner = Some(context.control);
         let started = Instant::now();
         if let Some(thread) = native
             .finish_or_defer(run)
             .map_err(command::CaptureAttemptError::fatal)?
         {
             drop(encoder);
+            temp_output.disarm();
             run.retain(super::native_drain::NativeTail {
-                encoder: thread,
-                temporary: temp_output,
+                encoder: Some(thread),
+                temporary: std::mem::take(&mut temp_output.path),
+                #[cfg(test)]
+                before_remove: super::native_drain::testing::BEFORE_REMOVE.take(),
             });
             return Err(command::CaptureAttemptError::fatal(anyhow::anyhow!(
                 "preview cancelled"
@@ -1219,8 +1230,14 @@ mod tests {
     use std::cell::RefCell;
 
     #[cfg(feature = "in-process-decode")]
-    #[test]
-    fn native_encoder_opens_output_only_when_a_grid_is_ready() {
+    command::encode::native_test! {
+        fn native_encoder_opens_output_only_when_a_grid_is_ready() {
+            check_encoder_starts_on_first_grid();
+        }
+    }
+
+    #[cfg(feature = "in-process-decode")]
+    fn check_encoder_starts_on_first_grid() {
         let error_message = |error| match error {
             command::CaptureAttemptError::Fatal(error) => error,
             command::CaptureAttemptError::Backend(error) => anyhow::anyhow!("{error}"),

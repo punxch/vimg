@@ -48,6 +48,14 @@ and stops its first decoder. Other backends wait before starting their attempt.
 Earlier cancellations and services with multiple workers finish cleanup on
 their worker.
 
+The temporary AVIF stays covered until publication wins, including withdrawals
+after encoder exit. Cleanup retries Windows sharing and lock violations. Any
+other deletion error wakes the waiting preview with a failure. Reselections of
+the old key and other requests that need rendering receive failed deliveries
+while the temporary path remains. The old key still takes one admission slot.
+A valid cached preview for another key can be delivered. Once the service
+confirms the temporary path has disappeared, new requests can render again.
+
 ## Consequences
 
 The service performs less unnecessary work after rapid navigation, without
