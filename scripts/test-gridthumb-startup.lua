@@ -1,6 +1,7 @@
 -- Run with: lua scripts/test-gridthumb-startup.lua [plugin-path]
 local plugin, state, local_events, remote_events, events, sent, notifications
-local alive, ticks, launched, sleep_hook
+local alive, ticks, launched, sleep_hook, session
+local now = 1000
 Url = function(value) return value end
 cx = { active = { current = { hovered = { url = "a.mkv" } } } }
 fs = { cha = function(path)
@@ -8,6 +9,7 @@ fs = { cha = function(path)
 end }
 ya = {
     sync = function(fn) return function(...) return fn(state, ...) end end,
+    time = function() return { unix = now } end,
     quote = function(value) return '"' .. value .. '"' end,
     dbg = function() end,
     emit = function(action, args)
@@ -17,7 +19,8 @@ ya = {
             launched = launched + 1
         end
     end,
-    sleep = function()
+    sleep = function(seconds)
+        now = now + seconds
         ticks = ticks + 1
         if launched > 0 and ticks >= 6 and alive ~= "never" then alive = true end
         if sleep_hook then sleep_hook() end
@@ -31,14 +34,14 @@ ps = {
         assert(receiver == 0)
         sent[#sent + 1] = { event, body }
         if event == "vimg-gridthumb-ping" and alive == true then
-            remote_events["gridthumb-service-ready"] { token = body.token }
+            remote_events["gridthumb-service-ready"] { token = body.token, delivery_session = session }
         end
     end,
 }
 plugin = dofile(arg[1] or "gridthumb.yazi/main.lua")
 local function reset(options)
     state, local_events, remote_events, events, sent, notifications = {}, {}, {}, {}, {}, {}
-    alive, ticks, launched, sleep_hook = false, 0, 0, nil
+    alive, ticks, launched, sleep_hook, session = false, 0, 0, nil, nil
     cx.active.current.hovered = { url = "a.mkv" }
     plugin.setup(state, options)
 end
@@ -105,3 +108,76 @@ reset { auto_start = false }
 request()
 assert(#requests() == 1 and #events == 0)
 print("gridthumb startup: lazy launch, ready handshake, reuse, restart, pending refresh, stale selection and timeout passed")
+local function last_delivery()
+    for i = #sent, 1, -1 do
+        if sent[i][1] == "vimg-gridthumb-deliver" then return sent[i][2] end
+    end
+end
+local function watch()
+    plugin:entry { args = { "watch" } }
+end
+local function answer(req, status, service)
+    remote_events["gridthumb-delivery"] { request_id = req.request_id, session = service or req.session, status = status }
+end
+reset()
+alive, session = true, "first"
+request()
+run_start()
+local first = assert(last_delivery())
+assert(first.request_id and first.session == session and #requests() == 0)
+answer(first, "accepted")
+remote_events["gridthumb-avif-ready"] { file=first.file, cache=first.cache, session=session, request_id=first.request_id }
+assert(events[#events][1] == "peek" and not state.delivery)
+local before = #sent
+request(nil, true)
+local refresh = last_delivery()
+assert(#sent == before+1 and refresh.request_id > first.request_id and refresh.refresh, "warm F5 must publish immediately")
+request() -- ordinary peek following the refresh
+assert(#sent == before+1)
+answer(first, "ready")
+answer(refresh, "ready", "previous-service")
+assert(state.delivery.request == refresh)
+-- Missing acceptance: discover again and retry the same F5 ID.
+watch()
+assert(state.service_starting and state.pending == refresh)
+plugin:start_service(state.service_token)
+assert(last_delivery().request_id == refresh.request_id and last_delivery().refresh)
+-- Service disappears after acceptance while the file remains hovered.
+answer(refresh, "accepted")
+local calls = 0
+sleep_hook = function()
+    calls = calls + 1
+    if calls == 2 then alive = false end
+end
+watch()
+assert(calls == 5 and state.pending == refresh and state.service_starting)
+sleep_hook = nil
+alive, session = true, "replacement"
+plugin:start_service(state.service_token)
+assert(last_delivery().request_id == refresh.request_id and last_delivery().session == session)
+answer(refresh, "accepted", "first")
+assert(not state.delivery.answered)
+answer(refresh, "accepted")
+-- Lost completion: the same-service status reply ends the outstanding interest.
+calls = 0
+sleep_hook = function()
+    calls = calls + 1
+    if calls == 5 then answer(refresh, "ready") end
+end
+watch()
+assert(calls == 5 and not state.delivery and events[#events][1] == "peek")
+sleep_hook = nil
+request()
+local abandoned = last_delivery()
+cx.active.current.hovered = { url = "b.mkv" }
+local_events.hover()
+assert(sent[#sent][1] == "vimg-gridthumb-cancel" and sent[#sent][2].request_id == abandoned.request_id)
+before = #sent
+watch()
+answer(abandoned, "ready")
+assert(#sent == before and not state.service_starting and not state.delivery)
+request("b.mkv")
+local current = last_delivery()
+answer(current, "busy")
+assert(not state.delivery and notifications[#notifications].level == "warn")
+print("gridthumb delivery: direct admission, retry identity, crash after acceptance, lost completion and withdrawn interest passed")

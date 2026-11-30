@@ -37,52 +37,93 @@ end)
 local function cancel_stale_preview(state)
 	local hovered = active_tab().current.hovered
 	if state.preview and (not hovered or state.preview.file ~= tostring(hovered.url)) then
-		ps.pub_to(0, "vimg-gridthumb-cancel", { cache = state.preview.cache })
-		state.preview = nil
-		state.pending = nil
+		ps.pub_to(0, "vimg-gridthumb-cancel", { cache = state.preview.cache, request_id = state.preview.request_id })
+		state.preview, state.pending, state.delivery = nil, nil, nil
 	end
 end
 
-local function publish_current_request(state, request)
-	cancel_stale_preview(state)
-	local hovered = active_tab().current.hovered
-	-- An async preload may finish after the user has moved to another file.
-	if not hovered or request.file ~= tostring(hovered.url) then
-		return
-	end
-	state.preview = { file = request.file, cache = request.cache }
-	request.latest = true
-	ps.pub_to(0, "vimg-gridthumb-request", request)
-end
-
-local publish_avif_request = ya.sync(function(state, request)
-	if not state.auto_start then
-		return publish_current_request(state, request)
-	end
-	cancel_stale_preview(state)
-	local hovered = active_tab().current.hovered
-	if not hovered or request.file ~= tostring(hovered.url) then
-		return
-	end
-	if state.pending and state.pending.cache == request.cache then
-		request.refresh = request.refresh or state.pending.refresh
-	end
-	state.preview = { file = request.file, cache = request.cache }
+local function discover_service(state, request)
 	state.pending = request
 	if not state.service_starting then
 		state.service_starting = true
 		state.service_token = (state.service_token or 0) + 1
 		ya.emit("plugin", { "gridthumb", "start " .. state.service_token })
 	end
+end
+
+local function now_seconds()
+	local now = ya.time()
+	return type(now) == "number" and now or now.unix
+end
+
+local function publish_current_request(state, request)
+	cancel_stale_preview(state)
+	local hovered = active_tab().current.hovered
+	if not hovered or request.file ~= tostring(hovered.url) then return end
+	state.preview = request
+	request.latest = true
+	if not state.delivery_session then
+		request.session, request.request_id = nil, nil
+		return ps.pub_to(0, "vimg-gridthumb-request", request)
+	end
+	if not request.request_id then
+		-- Seed from the wall clock so reopening Yazi with an explicit client ID
+		-- also advances beyond this sender's last receipt in the live service.
+		state.sequence = math.max((state.sequence or 0) + 1, math.floor(now_seconds() * 1e6))
+		request.request_id = state.sequence
+	end
+	request.session = state.delivery_session
+	state.delivery = { request = request, answered = false, deadline = now_seconds() + 0.5 }
+	ps.pub_to(0, "vimg-gridthumb-deliver", request)
+	if not state.watching then
+		state.watching = true
+		ya.emit("plugin", { "gridthumb", "watch" })
+	end
+end
+
+local publish_avif_request = ya.sync(function(state, request)
+	if not state.auto_start then return publish_current_request(state, request) end
+	cancel_stale_preview(state)
+	local hovered = active_tab().current.hovered
+	if not hovered or request.file ~= tostring(hovered.url) then return end
+	local current = state.pending or (state.delivery and state.delivery.request)
+	if current and current.cache == request.cache and not request.refresh then return end
+	state.delivery = nil
+	state.preview = request
+	if state.delivery_session then return publish_current_request(state, request) end
+	discover_service(state, request)
+end)
+
+-- After acceptance, a slow capture keeps its place. Querying the same request
+-- returns its current receipt; renegotiate only when that service stops replying.
+local watch_delivery = ya.sync(function(state)
+	cancel_stale_preview(state)
+	local delivery = state.delivery
+	if not delivery then
+		state.watching = false
+		return false
+	end
+	local now = now_seconds()
+	if now < delivery.deadline then return true end
+	if not delivery.answered then
+		state.delivery_session, state.delivery, state.watching = nil, nil, false
+		discover_service(state, delivery.request)
+		return false
+	end
+	delivery.answered, delivery.deadline = false, now + 0.5
+	ps.pub_to(0, "vimg-gridthumb-deliver", delivery.request)
+	return true
 end)
 
 local service_probe = ya.sync(function(state, token, finish)
+	if token == state.service_token and not state.pending then state.service_starting = false end
 	local ready = not state.service_starting or token ~= state.service_token
 	if ready then
 		return true
 	elseif finish then
 		state.service_starting = false
 		state.pending = nil
+		return false
 	elseif state.service_starting then
 		ps.pub_to(0, "vimg-gridthumb-ping", { token = state.service_token })
 	end
@@ -162,6 +203,27 @@ local function media_descriptor(url, meta)
 	return descriptor
 end
 
+local function delivery_result(state, body, status)
+	local delivery = state.delivery
+	local request = delivery and delivery.request or state.pending
+	if not request or not body or not request.request_id or request.request_id ~= body.request_id
+		or request.session ~= body.session then return end
+	if status == "accepted" then
+		if delivery then delivery.answered, delivery.deadline = true, now_seconds() + 2 end
+		return
+	end
+	state.pending, state.delivery = nil, nil
+	local hovered = active_tab().current.hovered
+	if not hovered or tostring(hovered.url) ~= request.file then return end
+	if status == "ready" then
+		ya.emit("peek", { only_if = hovered.url, force = true })
+	elseif status == "busy" then
+		ya.notify { title = "gridthumb", content = "Preview service is busy", level = "warn", timeout = 3 }
+	elseif status == "failed" then
+		ya.notify { title = "gridthumb", content = body.error or "Preview generation failed", level = "error", timeout = 5 }
+	end
+end
+
 function M:setup(options)
 	options = options or {}
 	self.gridthumb = options.gridthumb or options.vimg or "gridthumb"
@@ -182,13 +244,20 @@ function M:setup(options)
 			return
 		end
 		self.service_starting = false
+		self.delivery_session = body.delivery_session
 		local request = self.pending
 		self.pending = nil
 		if request then
 			publish_current_request(self, request)
 		end
 	end)
+	ps.sub_remote("gridthumb-delivery", function(body)
+		if body then delivery_result(self, body, body.status) end
+	end)
+	ps.sub_remote("gridthumb-avif-failed", function(body) delivery_result(self, body, "failed") end)
 	ps.sub_remote("gridthumb-avif-ready", function(body)
+		if body and body.request_id then return delivery_result(self, body, "ready") end
+		if self.delivery or (self.pending and self.pending.request_id) then return end
 		local hovered = active_tab().current.hovered
 		if hovered and body and body.file == tostring(hovered.url) then
 			ya.dbg("[gridthumb] avif ready:", tostring(body.cache))
@@ -226,7 +295,7 @@ function M:start_service(token)
 			return
 		end
 	end
-	service_probe(token, true)
+	if service_probe(token, true) then return end
 	ya.notify { title = "gridthumb", content = "Preview service did not respond: " .. executable .. "; check gridthumb and ya versions/PATH", level = "error", timeout = 8 }
 end
 
@@ -234,6 +303,9 @@ end
 function M:entry(job)
 	if job.args[1] == "start" then
 		return self:start_service(tonumber(job.args[2]))
+	elseif job.args[1] == "watch" then
+		repeat ya.sleep(0.5) until not watch_delivery()
+		return
 	elseif job.args[1] ~= "refresh" then
 		return
 	end

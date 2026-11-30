@@ -1,6 +1,8 @@
 use super::vcs::PreviewRun;
+mod delivery;
 use crate::command;
 use anyhow::{Context, ensure};
+use delivery::{Delivery, DeliveryStatus, Replies};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
@@ -90,6 +92,8 @@ struct Job {
     media: Option<command::MediaDescriptor>,
     yazi_id: Option<String>,
     refresh: bool,
+    // Refreshes satisfied by this capture, used to recover a published F5 after restart.
+    refresh_ids: Option<HashMap<String, u64>>,
 }
 
 impl Job {
@@ -161,6 +165,7 @@ impl Job {
                 .get("yazi_id")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
+            refresh_ids: None,
             refresh: value.get("refresh").and_then(serde_json::Value::as_bool) == Some(true),
         })
     }
@@ -175,6 +180,7 @@ impl Job {
 
 #[derive(Default)]
 struct QueueState {
+    deliveries: HashMap<String, Delivery>,
     jobs: HashSet<PathBuf>,
     // Legacy/batch requests remain subscribed until completion. Interactive
     // clients opt into one replaceable preview interest per Yazi instance.
@@ -217,6 +223,14 @@ impl Scheduler {
 
     fn submit_inner(&self, job: Job, latest: bool) -> SubmitResult {
         let mut state = self.state.lock().unwrap();
+        // A legacy interactive client may reuse a previously negotiated DDS ID.
+        if latest && let Some(sender) = &job.yazi_id {
+            state.deliveries.remove(sender);
+        }
+        self.admit(&mut state, job, latest)
+    }
+
+    fn admit(&self, state: &mut QueueState, job: Job, latest: bool) -> SubmitResult {
         if latest {
             if let Some(id) = &job.yazi_id {
                 if state
@@ -225,12 +239,12 @@ impl Scheduler {
                     .is_some_and(|cache| cache != &job.cache)
                 {
                     let previous = state.previews.remove(id).unwrap();
-                    remove_orphaned_preview(&mut state, &previous);
+                    remove_orphaned_preview(state, &previous);
                 }
             }
         }
         if state.jobs.contains(&job.cache) {
-            add_subscriber(&mut state, &job, latest);
+            add_subscriber(state, &job, latest);
             if let Some(run) = state.active.get(&job.cache) {
                 // Renewed interest must wait for the cancelled writer to leave.
                 // An ordinary request cannot downgrade an already pending refresh.
@@ -260,21 +274,35 @@ impl Scheduler {
             if let Some(evicted) = state.queued.pop_front() {
                 state.jobs.remove(&evicted.cache);
                 state.subscribers.remove(&evicted.cache);
+                for delivery in state.deliveries.values_mut() {
+                    if delivery.cache == evicted.cache
+                        && delivery.status == DeliveryStatus::Accepted
+                    {
+                        delivery.finish(DeliveryStatus::Busy);
+                    }
+                }
                 state.previews.retain(|_, cache| cache != &evicted.cache);
             } else {
                 return SubmitResult::Busy;
             }
         }
 
-        add_subscriber(&mut state, &job, latest);
+        add_subscriber(state, &job, latest);
         state.jobs.insert(job.cache.clone());
         state.queued.push_back(job);
         self.ready.notify_one();
         SubmitResult::Queued
     }
 
-    fn cancel_preview(&self, id: &str, cache: &Path) {
+    fn cancel_preview(&self, id: &str, cache: &Path, request_id: Option<u64>) {
         let mut state = self.state.lock().unwrap();
+        let delivery = state.deliveries.get_mut(id).filter(|d| d.cache == cache);
+        if request_id.is_some() && request_id != delivery.as_ref().map(|d| d.number) {
+            return;
+        }
+        if let Some(delivery) = delivery {
+            delivery.finish(DeliveryStatus::Cancelled);
+        }
         // A delayed cancellation for an older preview cannot cancel its successor.
         if state
             .previews
@@ -293,18 +321,39 @@ impl Scheduler {
         }
         // Taking the newest entry preserves interactive priority. The oldest
         // queued entry is the one replaced at the Admission limit.
-        let job = state.queued.pop_back().unwrap();
+        let mut job = state.queued.pop_back().unwrap();
+        if let Some(ids) = &mut job.refresh_ids {
+            // A queued capture can satisfy several clients' F5 requests. Later
+            // refreshes go into a successor and must not appear in this manifest.
+            for (sender, delivery) in &state.deliveries {
+                if delivery.refresh
+                    && delivery.status == DeliveryStatus::Accepted
+                    && delivery.cache == job.cache
+                {
+                    ids.insert(sender.clone(), delivery.number);
+                }
+            }
+        }
         state.active.insert(job.cache.clone(), Arc::default());
         job
     }
 
+    #[cfg(test)]
     fn finish(&self, cache: &Path) -> Vec<String> {
+        self.finish_with_status(cache, DeliveryStatus::Ready).0
+    }
+
+    fn finish_with_status(
+        &self,
+        cache: &Path,
+        status: DeliveryStatus,
+    ) -> (Vec<String>, HashMap<String, u64>) {
         let mut state = self.state.lock().unwrap();
         state.active.remove(cache);
         if let Some(next_job) = state.reruns.remove(cache) {
             state.queued.push_back(next_job);
             self.ready.notify_one();
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
         state.jobs.remove(cache);
         let mut subscribers = state.subscribers.remove(cache).unwrap_or_default();
@@ -316,7 +365,17 @@ impl Scheduler {
                 true
             }
         });
-        subscribers.into_iter().collect()
+        let mut numbers = HashMap::new();
+        for id in &subscribers {
+            if let Some(d) = state.deliveries.get_mut(id)
+                && d.cache == cache
+                && d.status == DeliveryStatus::Accepted
+            {
+                d.finish(status);
+                numbers.insert(id.clone(), d.number);
+            }
+        }
+        (subscribers.into_iter().collect(), numbers)
     }
 }
 
@@ -400,11 +459,15 @@ impl Serve {
 }
 
 fn receive_yazi_requests(scheduler: Arc<Scheduler>, ya: &Path) -> anyhow::Result<()> {
+    let replies = Replies::start(ya)?;
     loop {
         let mut child = ProcessCommand::new(ya)
             .args([
                 "sub",
-                &format!("{REQUEST_EVENT},{CANCEL_EVENT},{PING_EVENT}"),
+                &format!(
+                    "{REQUEST_EVENT},{CANCEL_EVENT},{PING_EVENT},{}",
+                    delivery::SUBMIT
+                ),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -420,10 +483,15 @@ fn receive_yazi_requests(scheduler: Arc<Scheduler>, ya: &Path) -> anyhow::Result
             match line {
                 Ok(line) if line.split(',').next() == Some(PING_EVENT) => {
                     let response = service_response(&line).and_then(|(receiver, body)| {
-                        publish_yazi_event(ya, receiver, SERVICE_READY_EVENT, &body)
+                        replies.send(receiver, SERVICE_READY_EVENT, body)
                     });
                     if let Err(error) = response {
                         eprintln!("[serve] Cannot answer service probe: {error}");
+                    }
+                }
+                Ok(line) if line.split(',').next() == Some(delivery::SUBMIT) => {
+                    if let Err(error) = delivery::receive(&line, &scheduler, &replies) {
+                        eprintln!("[serve] Cannot handle preview delivery: {error}");
                     }
                 }
                 Ok(line) => match submit_dds_message(&line, &scheduler) {
@@ -461,7 +529,7 @@ fn service_response(line: &str) -> anyhow::Result<(&str, String)> {
         .context("missing probe token")?;
     Ok((
         sender,
-        serde_json::json!({ "token": token, "pid": std::process::id() }).to_string(),
+        serde_json::json!({ "token": token, "pid": std::process::id(), "delivery_session": delivery::session() }).to_string(),
     ))
 }
 
@@ -491,7 +559,11 @@ fn submit_dds_message(line: &str, scheduler: &Scheduler) -> anyhow::Result<Submi
             .get("cache")
             .and_then(serde_json::Value::as_str)
             .context("missing cache")?;
-        scheduler.cancel_preview(sender, Path::new(cache));
+        scheduler.cancel_preview(
+            sender,
+            Path::new(cache),
+            value.get("request_id").and_then(serde_json::Value::as_u64),
+        );
         return Ok(SubmitResult::Cancelled);
     }
     let mut job = Job::from_value(&value).context("invalid job fields")?;
@@ -549,6 +621,7 @@ fn worker(
                     &job.file,
                     &job.cache,
                     &completion.subscribers,
+                    &completion.delivery_numbers,
                     READY_EVENT,
                     None,
                 );
@@ -570,6 +643,7 @@ fn worker(
                 &job.file,
                 &job.cache,
                 &completion.subscribers,
+                &completion.delivery_numbers,
                 FAILED_EVENT,
                 Some(&reason),
             ),
@@ -580,6 +654,7 @@ fn worker(
 struct ServiceCompletion {
     outcome: ServiceJobOutcome,
     subscribers: Vec<String>,
+    delivery_numbers: HashMap<String, u64>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -598,29 +673,34 @@ fn complete_job(
     publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> ServiceCompletion {
     let control = Arc::clone(&scheduler.state.lock().unwrap().active[&job.cache]);
-    if !job.refresh && cache_is_current(job, capture_backend) {
-        return ServiceCompletion {
-            outcome: ServiceJobOutcome::Reused,
-            subscribers: scheduler.finish(&job.cache),
-        };
-    }
-    let outcome = match run_capture(capture_backend, &control) {
-        Ok(()) => match publish() {
-            Ok(()) => ServiceJobOutcome::Published,
+    let outcome = if cache_is_current(job, capture_backend) {
+        ServiceJobOutcome::Reused
+    } else {
+        match run_capture(capture_backend, &control) {
+            Ok(()) => match publish() {
+                Ok(()) => ServiceJobOutcome::Published,
+                Err(error) => {
+                    eprintln!("[serve] Manifest error: {}: {error}", job.file_name());
+                    ServiceJobOutcome::Failed(error.to_string())
+                }
+            },
+            Err(_) if control.is_cancelled() => ServiceJobOutcome::Cancelled,
             Err(error) => {
-                eprintln!("[serve] Manifest error: {}: {error}", job.file_name());
+                eprintln!("[serve] Error: {}: {error}", job.file_name());
                 ServiceJobOutcome::Failed(error.to_string())
             }
-        },
-        Err(_) if control.is_cancelled() => ServiceJobOutcome::Cancelled,
-        Err(error) => {
-            eprintln!("[serve] Error: {}: {error}", job.file_name());
-            ServiceJobOutcome::Failed(error.to_string())
         }
     };
+    let status = match outcome {
+        ServiceJobOutcome::Published | ServiceJobOutcome::Reused => DeliveryStatus::Ready,
+        ServiceJobOutcome::Cancelled => DeliveryStatus::Cancelled,
+        ServiceJobOutcome::Failed(_) => DeliveryStatus::Failed,
+    };
+    let (subscribers, delivery_numbers) = scheduler.finish_with_status(&job.cache, status);
     ServiceCompletion {
         outcome,
-        subscribers: scheduler.finish(&job.cache),
+        subscribers,
+        delivery_numbers,
     }
 }
 
@@ -692,14 +772,21 @@ fn current_manifest(
 fn cache_is_current(job: &Job, backend: command::CaptureBackendPolicy) -> bool {
     // Diagnostic knobs can change the capture profile or intentionally omit
     // work. Neither consume cached results nor promote them to normal runs.
-    if prototype_run() {
+    if prototype_run() || (job.refresh && job.refresh_ids.is_none()) {
         return false;
     }
     let check = || -> anyhow::Result<bool> {
         let (source, expected) = current_manifest(job, backend)?;
         let bytes = fs::read(manifest_path(&job.cache, &source))?;
-        let stored: serde_json::Value = serde_json::from_slice(&bytes)?;
-        Ok(stored == expected)
+        let mut stored: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let receipts = stored.as_object_mut().and_then(|m| m.remove("refresh_ids"));
+        let refreshed = job.refresh_ids.as_ref().is_none_or(|ids| {
+            receipts.as_ref().is_some_and(|saved| {
+                ids.iter()
+                    .all(|(sender, id)| saved[sender].as_u64() == Some(*id))
+            })
+        });
+        Ok(stored == expected && refreshed)
     };
     // Missing, legacy, changed or invalid artifacts take the generation path.
     check().unwrap_or(false)
@@ -710,7 +797,10 @@ fn prototype_run() -> bool {
 }
 
 fn publish_manifest(job: &Job, backend: command::CaptureBackendPolicy) -> anyhow::Result<()> {
-    let (source, manifest) = current_manifest(job, backend)?;
+    let (source, mut manifest) = current_manifest(job, backend)?;
+    if let Some(ids) = &job.refresh_ids {
+        manifest["refresh_ids"] = serde_json::json!(ids);
+    }
     let manifest_path = manifest_path(&job.cache, &source);
     let parent = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     let temporary = parent.join(format!(".{}.tmp", fastrand::u64(..)));
@@ -731,6 +821,7 @@ fn notify_yazi(
     video: &Path,
     cache: &Path,
     subscribers: &[String],
+    numbers: &HashMap<String, u64>,
     event: &str,
     failure_reason: Option<&str>,
 ) {
@@ -745,8 +836,13 @@ fn notify_yazi(
             "cache": cache.to_string_lossy(),
         }),
     };
-    let payload = payload.to_string();
     for yazi_id in subscribers {
+        let mut payload = payload.clone();
+        if let Some(number) = numbers.get(yazi_id) {
+            payload["request_id"] = (*number).into();
+            payload["session"] = delivery::session().into();
+        }
+        let payload = payload.to_string();
         if let Err(error) = publish_yazi_event(ya, yazi_id, event, &payload) {
             eprintln!("[serve] Cannot notify Yazi: {error}");
         }
@@ -900,6 +996,7 @@ mod tests {
             media: None,
             yazi_id: None,
             refresh: false,
+            refresh_ids: None,
         }
     }
 
@@ -991,9 +1088,9 @@ mod tests {
             &active,
             command::CaptureBackendPolicy::Auto,
             |_, run| {
-                scheduler.cancel_preview("1", &active.cache);
+                scheduler.cancel_preview("1", &active.cache, None);
                 assert!(!run.is_cancelled(), "second instance is still waiting");
-                scheduler.cancel_preview("2", &active.cache);
+                scheduler.cancel_preview("2", &active.cache, None);
                 assert!(run.is_cancelled());
                 request.refresh = true;
                 scheduler.submit_inner(request.clone(), true);
@@ -1036,7 +1133,7 @@ mod tests {
             let active = scheduler.next();
             request.yazi_id = subscriber.clone();
             scheduler.submit(request);
-            scheduler.cancel_preview("interactive", &active.cache);
+            scheduler.cancel_preview("interactive", &active.cache, None);
             let result = complete_job(
                 &scheduler,
                 &active,
@@ -1417,6 +1514,28 @@ mod tests {
     }
 
     #[test]
+    fn a_published_refresh_survives_service_restart_only_for_its_original_sender_and_id() {
+        let root = temporary_test_dir("refresh-receipt");
+        let mut job = cached_test_job(&root);
+        let policy = command::CaptureBackendPolicy::Auto;
+        job.refresh = true;
+        job.refresh_ids = Some(HashMap::from([("first".into(), 7), ("second".into(), 9)]));
+        publish_manifest(&job, policy).unwrap();
+        job.refresh_ids = Some(HashMap::from([("first".into(), 7)]));
+        assert!(cache_is_current(&job, policy));
+        job.refresh_ids = Some(HashMap::from([("second".into(), 9)]));
+        assert!(cache_is_current(&job, policy));
+        job.refresh_ids = Some(HashMap::from([("other".into(), 7)]));
+        assert!(!cache_is_current(&job, policy));
+        job.refresh_ids = Some(HashMap::from([("first".into(), 8)]));
+        assert!(!cache_is_current(&job, policy));
+        job.refresh = false;
+        job.refresh_ids = None;
+        assert!(cache_is_current(&job, policy));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn completed_cache_skips_generation_and_notifies_all_waiters() {
         let root = temporary_test_dir("cache-hit");
         let mut job = cached_test_job(&root);
@@ -1529,7 +1648,7 @@ mod tests {
         let active = scheduler.next();
         job.refresh = true;
         scheduler.submit_inner(job, true);
-        scheduler.cancel_preview("123", &active.cache);
+        scheduler.cancel_preview("123", &active.cache, None);
         assert!(scheduler.finish(&active.cache).is_empty());
         let state = scheduler.state.lock().unwrap();
         assert!(state.jobs.is_empty());
@@ -1809,6 +1928,7 @@ mod tests {
                 media: Some(media.clone()),
                 yazi_id: None,
                 refresh: false,
+                refresh_ids: None,
             })
             .collect();
         for job in &jobs {
@@ -1934,6 +2054,7 @@ mod tests {
                 media: Some(media.clone()),
                 yazi_id: None,
                 refresh: false,
+                refresh_ids: None,
             };
             scheduler.submit(job.clone());
             let active = scheduler.next();
@@ -2002,7 +2123,7 @@ mod tests {
             let mut preview = job("shared.avif");
             preview.yazi_id = Some("preview-client".to_owned());
             scheduler.submit_inner(preview, true);
-            scheduler.cancel_preview("preview-client", Path::new("shared.avif"));
+            scheduler.cancel_preview("preview-client", Path::new("shared.avif"), None);
             assert_eq!(scheduler.next().cache, Path::new("shared.avif"));
             assert_eq!(
                 scheduler.finish(Path::new("shared.avif")),

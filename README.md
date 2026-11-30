@@ -32,9 +32,12 @@ gridthumb join [OPTIONS] --columns <COLUMNS> --output <OUTPUT> <CAPTURE_IMAGES>.
 ### Command: serve
 
 `gridthumb.yazi` starts the long-lived preview service automatically when an
-animated preview is first needed. It probes DDS before launching, reuses an
-existing service, and waits for its readiness response before submitting the
-preview. If the service exits, the next request starts it again.
+animated preview is first needed. The first DDS handshake discovers a running
+service or starts one. When the service advertises a delivery session, subsequent
+previews go directly into its queue. Acceptance is acknowledged asynchronously.
+If the process exits while a file is still selected, the plugin reconnects and
+resubmits that selection, even if the previous process had already accepted it.
+Changing files withdraws the outstanding request.
 
 To start the service manually:
 
@@ -112,7 +115,8 @@ caches unavailable capabilities for the Yazi session; per-file failures do not
 disable other files. Update both the executable and plugin, then restart Yazi to
 use the combined path.
 
-The plugin publishes `vimg-gridthumb-request` messages through Yazi DDS. The
+The plugin publishes `vimg-gridthumb-deliver` messages through Yazi DDS after
+negotiation. Older services and manually managed clients use `vimg-gridthumb-request`. The
 service receives them with `ya sub`, runs the equivalent of
 `gridthumb vcs -c3 -H160 -n9 <video> --output <file-cache>.avif` in-process, and
 publishes `gridthumb-avif-ready` back to the requesting Yazi instance with
@@ -169,7 +173,11 @@ Existing configurations using the `vimg` option can switch to `gridthumb`
 and point it at the renamed executable. Set
 `auto_start = false` to manage the service manually. Automatic startup requires
 an updated `gridthumb` with the `vimg-gridthumb-ping`/`gridthumb-service-ready` DDS
-handshake. The `ya` option passes `--ya <path>` to the service for both DDS
+handshake. A service that only supports the original handshake is probed for
+each request. With both sides updated, one watcher tracks the current preview.
+It checks for a missing acceptance after half a second and queries an unfinished
+request after two seconds. Retries reuse the request number, including F5.
+The `ya` option passes `--ya <path>` to the service for both DDS
 subscription and notifications; without it, the service uses `ya` from PATH.
 The CLI must match the running Yazi version, particularly when a custom build
 and a package-manager installation coexist.
