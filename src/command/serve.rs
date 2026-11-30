@@ -227,22 +227,36 @@ impl Scheduler {
         if latest && let Some(sender) = &job.yazi_id {
             state.deliveries.remove(sender);
         }
-        self.admit(&mut state, job, latest)
+        let (result, interrupt) = self.admit(&mut state, job, latest);
+        drop(state);
+        if let Some(handle) = interrupt {
+            handle.interrupt();
+        }
+        result
     }
 
-    fn admit(&self, state: &mut QueueState, job: Job, latest: bool) -> SubmitResult {
-        if latest {
-            if let Some(id) = &job.yazi_id {
-                if state
-                    .previews
-                    .get(id)
-                    .is_some_and(|cache| cache != &job.cache)
-                {
-                    let previous = state.previews.remove(id).unwrap();
-                    remove_orphaned_preview(state, &previous);
-                }
-            }
-        }
+    fn admit(
+        &self,
+        state: &mut QueueState,
+        job: Job,
+        latest: bool,
+    ) -> (SubmitResult, Option<Arc<dyn command::CaptureInterrupt>>) {
+        let interrupt = if latest
+            && let Some(id) = &job.yazi_id
+            && state
+                .previews
+                .get(id)
+                .is_some_and(|cache| cache != &job.cache)
+        {
+            let previous = state.previews.remove(id).unwrap();
+            remove_orphaned_preview(state, &previous)
+        } else {
+            None
+        };
+        (self.enqueue_or_share(state, job, latest), interrupt)
+    }
+
+    fn enqueue_or_share(&self, state: &mut QueueState, job: Job, latest: bool) -> SubmitResult {
         if state.jobs.contains(&job.cache) {
             add_subscriber(state, &job, latest);
             if let Some(run) = state.active.get(&job.cache) {
@@ -310,7 +324,11 @@ impl Scheduler {
             .is_some_and(|current| current == cache)
         {
             state.previews.remove(id);
-            remove_orphaned_preview(&mut state, cache);
+            let interrupt = remove_orphaned_preview(&mut state, cache);
+            drop(state);
+            if let Some(handle) = interrupt {
+                handle.interrupt();
+            }
         }
     }
 
@@ -379,20 +397,21 @@ impl Scheduler {
     }
 }
 
-fn remove_orphaned_preview(state: &mut QueueState, cache: &Path) {
+fn remove_orphaned_preview(
+    state: &mut QueueState,
+    cache: &Path,
+) -> Option<Arc<dyn command::CaptureInterrupt>> {
     if state.subscribers.contains_key(cache)
         || state.previews.values().any(|current| current == cache)
     {
-        return;
+        return None;
     }
     if let Some(index) = state.queued.iter().position(|job| job.cache == cache) {
         state.queued.remove(index);
         state.jobs.remove(cache);
     }
-    if let Some(run) = state.active.get(cache) {
-        run.cancel();
-    }
     state.reruns.remove(cache);
+    state.active.get(cache)?.cancel()
 }
 
 fn add_subscriber(state: &mut QueueState, job: &Job, latest: bool) {

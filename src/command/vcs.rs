@@ -8,7 +8,10 @@ use std::{
     fs,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU8, Ordering},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -88,24 +91,43 @@ pub struct Vcs {
 /// Publication and cancellation compete for a single transition. Once the
 /// completed AVIF is being installed, its manifest must also be finalized.
 #[derive(Default)]
-pub(super) struct PreviewRun(AtomicU8);
+pub(super) struct PreviewRun {
+    phase: AtomicU8,
+    capture: Mutex<Option<Weak<dyn command::CaptureInterrupt>>>,
+}
 
 impl PreviewRun {
     const RENDERING: u8 = 0;
     const CANCELLED: u8 = 1;
     const PUBLISHING: u8 = 2;
 
-    pub(super) fn cancel(&self) {
-        let _ = self.0.compare_exchange(
-            Self::RENDERING,
-            Self::CANCELLED,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+    // Claim cancellation under the queue lock. The caller interrupts the
+    // selected attempt after releasing that lock.
+    pub(super) fn cancel(&self) -> Option<Arc<dyn command::CaptureInterrupt>> {
+        let capture = self.capture.lock().unwrap();
+        self.phase
+            .compare_exchange(
+                Self::RENDERING,
+                Self::CANCELLED,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        capture.as_ref()?.upgrade()
+    }
+
+    fn attach_capture(
+        &self,
+        handle: Option<Arc<dyn command::CaptureInterrupt>>,
+    ) -> anyhow::Result<()> {
+        let mut capture = self.capture.lock().unwrap();
+        self.checkpoint()?;
+        *capture = handle.as_ref().map(Arc::downgrade);
+        Ok(())
     }
 
     pub(super) fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == Self::CANCELLED
+        self.phase.load(Ordering::Relaxed) == Self::CANCELLED
     }
 
     fn checkpoint(&self) -> anyhow::Result<()> {
@@ -114,7 +136,7 @@ impl PreviewRun {
     }
 
     fn begin_publication(&self) -> anyhow::Result<()> {
-        self.0
+        self.phase
             .compare_exchange(
                 Self::RENDERING,
                 Self::PUBLISHING,
@@ -224,6 +246,9 @@ impl Vcs {
         let selected = execute_vcs_backend_candidates(&self, &capture, |backend| {
             let attempt_started = Instant::now();
             let result = run_vcs_attempt(&self, &capture, backend, &attempt_context);
+            control
+                .checkpoint()
+                .map_err(command::CaptureAttemptError::fatal)?;
             if profile {
                 report_attempt_profile(backend, attempt_started.elapsed(), &result);
             }
@@ -776,6 +801,10 @@ fn run_vcs_attempt(
 
     context.spinner.set_message("Extracting");
     let stream = capture.start(backend, context.authority_manifest.is_some())?;
+    context
+        .control
+        .attach_capture(stream.interrupt_handle())
+        .map_err(command::CaptureAttemptError::fatal)?;
     let plan = stream.plan();
     let (grid_w, grid_h) = plan.grid_dimensions(vcs.columns);
     let nonce = fastrand::u64(..);
@@ -1176,6 +1205,28 @@ mod tests {
         publishing.begin_publication().unwrap();
         publishing.cancel();
         assert!(!publishing.is_cancelled());
+    }
+
+    #[test]
+    fn cancellation_rejects_late_registration_and_only_interrupts_the_current_attempt() {
+        #[derive(Default)]
+        struct Interrupt(std::sync::atomic::AtomicBool);
+        impl command::CaptureInterrupt for Interrupt {
+            fn interrupt(&self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let run = PreviewRun::default();
+        let old = Arc::new(Interrupt::default());
+        let current = Arc::new(Interrupt::default());
+        run.attach_capture(Some(old.clone())).unwrap();
+        run.attach_capture(Some(current.clone())).unwrap();
+        run.cancel().unwrap().interrupt();
+        assert!(current.0.load(Ordering::Relaxed));
+        assert!(!old.0.load(Ordering::Relaxed));
+        assert!(run.attach_capture(Some(old)).is_err());
+        assert!(run.cancel().is_none());
     }
 
     #[test]

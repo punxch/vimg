@@ -269,7 +269,6 @@ pub(super) fn start(
     let window_count = plan.windows().len();
     let mut receivers = Vec::with_capacity(window_count);
     let mut workers = Vec::with_capacity(window_count);
-    let cancelled = Arc::new(AtomicBool::new(false));
     let records = authority.then(|| Arc::new(Mutex::new(vec![None; window_count])));
     let ready = Arc::new(FrameReady::default());
     for (window, schedule) in plan
@@ -287,7 +286,6 @@ pub(super) fn start(
         let video = plan.video().to_owned();
         let dimensions = plan.frame_dimensions();
         let records = records.clone();
-        let cancelled = Arc::clone(&cancelled);
         let mut proto_for_worker = proto.clone();
         if proto.dump_dir.is_some() {
             proto_for_worker.dump_slots = plan.slots_for_window(window.capture_index());
@@ -302,7 +300,7 @@ pub(super) fn start(
                 schedule,
                 sender: &sender,
                 records,
-                cancelled: &cancelled,
+                cancelled: &sender.ready.cancelled,
                 proto: proto_for_worker,
                 hw_device: hw_device_for_worker,
             });
@@ -312,13 +310,10 @@ pub(super) fn start(
             result
         }));
     }
+    ready.frames.lock().unwrap().receivers = receivers;
     Ok(Box::new(LibavCaptureAttempt {
-        receivers: Mutex::new(receivers),
-        next: Mutex::new(0),
-        capture_count: window_count,
         workers,
         records,
-        cancelled,
         ready,
     }))
 }
@@ -328,18 +323,22 @@ pub(super) fn availability(plan: &CapturePlan) -> anyhow::Result<()> {
 }
 
 struct LibavCaptureAttempt {
-    receivers: Mutex<Vec<Receiver<anyhow::Result<CaptureFrame>>>>,
-    next: Mutex<usize>,
-    capture_count: usize,
     workers: Vec<JoinHandle<anyhow::Result<CaptureMetrics>>>,
     records: Option<AuthorityRecords>,
-    cancelled: Arc<AtomicBool>,
     ready: Arc<FrameReady>,
 }
 
 #[derive(Default)]
+struct ReadyFrames {
+    receivers: Vec<Receiver<anyhow::Result<CaptureFrame>>>,
+    next: usize,
+}
+
+#[derive(Default)]
 struct FrameReady {
-    scan: Mutex<()>,
+    // Packet readers share this flag without contending on the readiness lock.
+    cancelled: Box<AtomicBool>,
+    frames: Mutex<ReadyFrames>,
     changed: Condvar,
 }
 
@@ -347,8 +346,16 @@ impl FrameReady {
     fn notify(&self) {
         // Serialize notification with scan -> wait. Enqueueing never holds
         // this lock: a full bounded channel must not block the consumer.
-        let _scan = self.scan.lock().unwrap();
+        let _guard = self.frames.lock().unwrap();
         self.changed.notify_one();
+    }
+}
+
+impl super::CaptureInterrupt for FrameReady {
+    fn interrupt(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.frames.lock().unwrap().receivers.clear();
+        self.changed.notify_all();
     }
 }
 
@@ -378,43 +385,41 @@ impl Drop for FrameSender {
 }
 
 impl CaptureAttempt for LibavCaptureAttempt {
+    fn interrupt_handle(&self) -> Option<Arc<dyn super::CaptureInterrupt>> {
+        Some(self.ready.clone())
+    }
+
     fn recv(&self) -> anyhow::Result<CaptureFrame> {
-        let mut next = self.next.lock().unwrap();
-        let mut scan = self.ready.scan.lock().unwrap();
+        let mut frames = self.ready.frames.lock().unwrap();
         loop {
+            let count = frames.receivers.len();
             let mut any_connected = false;
-            {
-                let receivers = self.receivers.lock().unwrap();
-                for offset in 0..self.capture_count {
-                    let capture_index = (*next + offset) % self.capture_count;
-                    match receivers[capture_index].try_recv() {
-                        Ok(frame) => {
-                            *next += 1;
-                            return frame;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            any_connected = true;
-                        }
-                        // A worker that has produced all its frames drops its
-                        // sender; skip it and keep polling the others.
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            for offset in 0..count {
+                let index = (frames.next + offset) % count;
+                match frames.receivers[index].try_recv() {
+                    Ok(frame) => {
+                        frames.next += 1;
+                        return frame;
                     }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => any_connected = true,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
                 }
             }
             if !any_connected {
-                return Err(anyhow::anyhow!(
-                    "libav capture stream ended before all frames were produced"
-                ));
+                ensure!(
+                    !self.ready.cancelled.load(Ordering::Acquire),
+                    "libav capture cancelled"
+                );
+                anyhow::bail!("libav capture stream ended before all frames were produced");
             }
-            // Holding scan through the predicate check prevents lost wakeups.
-            // Keep the existing ready-channel order instead of blocking on a
-            // particular slow capture and backing up all the other workers.
-            scan = self.ready.changed.wait(scan).unwrap();
+            // The queue scan, cancellation and transition to waiting share a
+            // lock, so neither a first frame nor an interrupt can be missed.
+            frames = self.ready.changed.wait(frames).unwrap();
         }
     }
 
     fn finish(mut self: Box<Self>) -> anyhow::Result<CaptureCompletion> {
-        self.receivers.get_mut().unwrap().clear();
+        self.ready.frames.lock().unwrap().receivers.clear();
         let workers = std::mem::take(&mut self.workers);
         let records = self.records.take();
         let mut worker_error = None;
@@ -470,8 +475,7 @@ impl CaptureAttempt for LibavCaptureAttempt {
 
 impl Drop for LibavCaptureAttempt {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.receivers.get_mut().unwrap().clear();
+        super::CaptureInterrupt::interrupt(self.ready.as_ref());
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -506,6 +510,10 @@ fn decode_capture(request: DecodeRequest<'_>) -> anyhow::Result<CaptureMetrics> 
         hw_device,
     } = request;
     let mut counters = ProtoCounters::default();
+    ensure!(
+        !cancelled.load(Ordering::Acquire),
+        "libav capture cancelled"
+    );
     let open_started = Instant::now();
     let mut input = ffmpeg::format::input(video)
         .with_context(|| format!("opening input {}", video.display()))?;
@@ -540,6 +548,10 @@ fn decode_capture(request: DecodeRequest<'_>) -> anyhow::Result<CaptureMetrics> 
     }
     let target = (f64::from(start_s) * ffmpeg::ffi::AV_TIME_BASE as f64).round() as i64;
     let seek_started = Instant::now();
+    ensure!(
+        !cancelled.load(Ordering::Acquire),
+        "libav capture cancelled"
+    );
     input
         .seek(target, ..target)
         .context("libav capture seek failed")?;
@@ -1267,18 +1279,41 @@ mod frame_lifetime_tests {
             });
             receivers.push(receiver);
         }
+        ready.frames.lock().unwrap().receivers = receivers;
         (
             senders,
             LibavCaptureAttempt {
-                receivers: Mutex::new(receivers),
-                next: Mutex::new(0),
-                capture_count: count,
                 workers: Vec::new(),
                 records: None,
-                cancelled: Arc::new(AtomicBool::new(false)),
                 ready,
             },
         )
+    }
+
+    #[test]
+    fn interrupt_wakes_a_reader_before_the_first_frame() {
+        let (senders, stream) = test_stream(2);
+        let interrupt = stream.interrupt_handle().unwrap();
+        let (done_tx, done_rx) = sync_channel(0);
+        let reader = thread::spawn(move || {
+            done_tx.send(()).unwrap();
+            assert!(
+                stream
+                    .recv()
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("cancelled")
+            );
+            done_tx.send(()).unwrap();
+        });
+        done_rx.recv().unwrap();
+        interrupt.interrupt();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        drop(senders);
+        reader.join().unwrap();
     }
 
     #[test]
@@ -1355,16 +1390,22 @@ mod frame_lifetime_tests {
         let (mut senders, mut stream) = test_stream(1);
         let sender = senders.pop().unwrap();
         let (full_tx, full_rx) = sync_channel(1);
+        let (stopped_tx, stopped_rx) = sync_channel(1);
         stream.workers.push(thread::spawn(move || {
             for _ in 0..2 {
                 sender.send(Err(anyhow::anyhow!("queued"))).unwrap();
             }
             full_tx.send(()).unwrap();
             assert!(sender.send(Err(anyhow::anyhow!("blocked"))).is_err());
+            stopped_tx.send(()).unwrap();
             Ok(CaptureMetrics::default())
         }));
         full_rx
             .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        stream.interrupt_handle().unwrap().interrupt();
+        stopped_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();
         drop(stream);
     }

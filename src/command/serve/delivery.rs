@@ -82,7 +82,7 @@ impl Scheduler {
                 number,
             )]));
         }
-        let result = self.admit(&mut state, job, true);
+        let (result, interrupt) = self.admit(&mut state, job, true);
         let status = if result == SubmitResult::Busy {
             DeliveryStatus::Busy
         } else {
@@ -99,6 +99,9 @@ impl Scheduler {
             },
         );
         drop(state);
+        if let Some(handle) = interrupt {
+            handle.interrupt();
+        }
         println!("[serve] DDS request: {}", result.protocol());
         status
     }

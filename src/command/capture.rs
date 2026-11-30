@@ -669,7 +669,14 @@ pub(crate) struct CaptureDiagnostics {
     pub(crate) metrics: CaptureMetrics,
 }
 
+pub(crate) trait CaptureInterrupt: Send + Sync {
+    fn interrupt(&self);
+}
+
 pub(crate) trait CaptureAttempt {
+    fn interrupt_handle(&self) -> Option<Arc<dyn CaptureInterrupt>> {
+        None
+    }
     fn recv(&self) -> anyhow::Result<CaptureFrame>;
     fn finish(self: Box<Self>) -> anyhow::Result<CaptureCompletion>;
 }
@@ -679,6 +686,11 @@ struct FfmpegCaptureAttempt {
 }
 
 impl CaptureAttempt for FfmpegCaptureAttempt {
+    #[cfg(windows)]
+    fn interrupt_handle(&self) -> Option<Arc<dyn CaptureInterrupt>> {
+        Some(self.inner.interrupt_handle())
+    }
+
     fn recv(&self) -> anyhow::Result<CaptureFrame> {
         self.inner.recv()
     }
@@ -697,6 +709,10 @@ impl CaptureAttempt for FfmpegCaptureAttempt {
 }
 
 impl CaptureStream<'_> {
+    pub(super) fn interrupt_handle(&self) -> Option<Arc<dyn CaptureInterrupt>> {
+        self.inner.interrupt_handle()
+    }
+
     fn diagnostics(&self) -> CaptureDiagnostics {
         CaptureDiagnostics {
             backend: self.backend.name(),

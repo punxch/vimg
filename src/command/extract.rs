@@ -283,6 +283,7 @@ impl Extract {
             receiver: Some(receiver),
             workers,
             authority_records,
+            frame_barrier,
         })
     }
 
@@ -309,6 +310,7 @@ impl Extract {
         let frame_size = (width * height * 3) as usize;
 
         let run_ffmpeg = |use_cuda: bool| -> anyhow::Result<()> {
+            ensure!(!frame_barrier.is_cancelled(), "FFmpeg capture stopped");
             let mut cmd = Command::new(crate::ffmpeg_tools::executable("ffmpeg"));
             if authority {
                 cmd.arg("-copyts");
@@ -349,12 +351,18 @@ impl Extract {
                     }
                 })?;
 
+            #[cfg(windows)]
+            if let Err(error) = frame_barrier.track(&child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
             let stdout = child.stdout.take().context(if authority {
                 "decoding failed: FFmpeg stdout was not piped"
             } else {
                 "FFmpeg stdout was not piped"
             })?;
-            let mut stderr_worker = if authority {
+            let stderr_worker = if authority {
                 let child_stderr = child
                     .stderr
                     .take()
@@ -369,54 +377,62 @@ impl Extract {
                 None
             };
             let mut reader = BufReader::new(stdout);
-            let mut last_frame = None;
-            let mut eof = false;
-            for frame_index in 0..capture_frames as usize {
-                if !eof {
-                    let _permit = semaphore.acquire();
-                    let mut raw = vec![0; frame_size];
-                    match reader.read_exact(&mut raw) {
-                        Ok(()) => {
-                            let image =
-                                RgbImage::from_raw(width, height, raw).context(if authority {
-                                    "decoding failed: FFmpeg emitted an invalid raw RGB frame"
+            let read_frames = (|| -> anyhow::Result<bool> {
+                let mut last_frame = None;
+                let mut eof = false;
+                for frame_index in 0..capture_frames as usize {
+                    if !eof {
+                        let _permit = semaphore.acquire();
+                        let mut raw = vec![0; frame_size];
+                        match reader.read_exact(&mut raw) {
+                            Ok(()) => {
+                                let image = RgbImage::from_raw(width, height, raw).context(
+                                    if authority {
+                                        "decoding failed: FFmpeg emitted an invalid raw RGB frame"
+                                    } else {
+                                        "FFmpeg emitted an invalid raw RGB frame"
+                                    },
+                                )?;
+                                last_frame = Some(Arc::new(image));
+                            }
+                            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+                                if frame_barrier.is_cancelled() {
+                                    return Ok(false);
+                                }
+                                eof = true;
+                            }
+                            Err(error) => {
+                                return Err(error).context(if authority {
+                                    "decoding failed: could not read FFmpeg RGB output"
                                 } else {
-                                    "FFmpeg emitted an invalid raw RGB frame"
-                                })?;
-                            last_frame = Some(Arc::new(image));
-                        }
-                        Err(error) if error.kind() == ErrorKind::UnexpectedEof => eof = true,
-                        Err(error) => {
-                            return Err(error).context(if authority {
-                                "decoding failed: could not read FFmpeg RGB output"
-                            } else {
-                                "could not read FFmpeg RGB output"
-                            });
+                                    "could not read FFmpeg RGB output"
+                                });
+                            }
                         }
                     }
-                }
-                let image = last_frame.as_ref().context(if authority {
-                    "decoding failed: FFmpeg produced 0 frames for capture"
-                } else {
-                    "FFmpeg produced 0 frames for capture"
-                })?;
-                if !send_pipe_frame(
-                    sender,
-                    frame_barrier,
-                    CaptureFrame {
-                        capture_index,
-                        animation_index: frame_index,
-                        image: Arc::clone(image),
-                    },
-                ) {
-                    frame_barrier.cancel();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(stderr_worker) = stderr_worker.take() {
-                        let _ = stderr_worker.join();
+                    let image = last_frame.as_ref().context(if authority {
+                        "decoding failed: FFmpeg produced 0 frames for capture"
+                    } else {
+                        "FFmpeg produced 0 frames for capture"
+                    })?;
+                    if !send_pipe_frame(
+                        sender,
+                        frame_barrier,
+                        CaptureFrame {
+                            capture_index,
+                            animation_index: frame_index,
+                            image: Arc::clone(image),
+                        },
+                    ) {
+                        frame_barrier.cancel();
+                        return Ok(false);
                     }
-                    return Ok(());
                 }
+                Ok(true)
+            })();
+            drop(reader);
+            if !matches!(read_frames, Ok(true)) {
+                let _ = child.kill();
             }
             let (status, stderr) = if let Some(stderr_worker) = stderr_worker {
                 let status = child
@@ -431,6 +447,9 @@ impl Extract {
                 let output = child.wait_with_output()?;
                 (output.status, output.stderr)
             };
+            if !read_frames? {
+                return Ok(());
+            }
             if authority {
                 ensure!(
                     status.success(),
@@ -471,10 +490,11 @@ impl Extract {
         if use_cuda {
             match run_ffmpeg(true) {
                 Ok(()) => Ok(()),
-                Err(_) => {
+                Err(_) if !frame_barrier.is_cancelled() => {
                     CUDA_AVAILABLE.store(false, Ordering::Relaxed);
                     run_ffmpeg(false)
                 }
+                Err(error) => Err(error),
             }
         } else {
             run_ffmpeg(false)
@@ -564,6 +584,7 @@ pub(crate) struct PipeExtractStream {
     receiver: Option<Receiver<anyhow::Result<CaptureFrame>>>,
     workers: Vec<JoinHandle<()>>,
     authority_records: Option<AuthorityRecords>,
+    frame_barrier: Arc<FrameBarrier>,
 }
 
 struct FrameBarrier {
@@ -577,6 +598,8 @@ struct FrameBarrierState {
     arrived: usize,
     generation: usize,
     cancelled: bool,
+    #[cfg(windows)]
+    children: Vec<std::os::windows::io::OwnedHandle>,
 }
 
 impl FrameBarrier {
@@ -612,9 +635,52 @@ impl FrameBarrier {
         state.cancelled = true;
         self.ready.notify_all();
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.state.lock().unwrap().cancelled
+    }
+
+    #[cfg(windows)]
+    fn track(&self, child: &std::process::Child) -> anyhow::Result<()> {
+        use std::os::windows::io::AsHandle;
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.cancelled, "FFmpeg capture stopped");
+        state.children.push(child.as_handle().try_clone_to_owned()?);
+        Ok(())
+    }
+}
+
+impl super::CaptureInterrupt for FrameBarrier {
+    fn interrupt(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.cancelled = true;
+        self.ready.notify_all();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn TerminateProcess(
+                    process: std::os::windows::io::RawHandle,
+                    exit_code: u32,
+                ) -> i32;
+            }
+            let children = std::mem::take(&mut state.children);
+            drop(state);
+            for child in children {
+                // Duplicates retain the exact process object across PID reuse.
+                // Termination releases a blocked pipe read. Its owner still waits.
+                unsafe { TerminateProcess(child.as_raw_handle(), 1) };
+            }
+        }
+    }
 }
 
 impl PipeExtractStream {
+    #[cfg(windows)]
+    pub(super) fn interrupt_handle(&self) -> Arc<dyn super::CaptureInterrupt> {
+        self.frame_barrier.clone()
+    }
     pub(crate) fn recv(&self) -> anyhow::Result<CaptureFrame> {
         self.receiver
             .as_ref()
@@ -625,11 +691,11 @@ impl PipeExtractStream {
 
     pub(crate) fn finish(mut self) -> anyhow::Result<Vec<CaptureAuthority>> {
         self.receiver.take();
+        let mut panicked = false;
         for worker in self.workers.drain(..) {
-            worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("extraction worker panicked"))?;
+            panicked |= worker.join().is_err();
         }
+        ensure!(!panicked, "extraction worker panicked");
         let Some(authority_records) = self.authority_records.take() else {
             return Ok(Vec::new());
         };
@@ -661,6 +727,9 @@ fn send_pipe_frame(
 
 impl Drop for PipeExtractStream {
     fn drop(&mut self) {
+        if !self.workers.is_empty() {
+            super::CaptureInterrupt::interrupt(self.frame_barrier.as_ref());
+        }
         self.receiver.take();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
@@ -701,5 +770,40 @@ impl Drop for SemaphoreGuard<'_> {
         let mut permits = self.semaphore.permits.lock().unwrap();
         *permits += 1;
         self.semaphore.ready.notify_one();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::command::CaptureInterrupt;
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn interrupt_stops_a_child_waiting_for_input_and_closes_registration() {
+        let barrier = FrameBarrier::new(1);
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/q", "/c", "set /p value="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _input = child.stdin.take().unwrap();
+        barrier.track(&child).unwrap();
+        barrier.interrupt();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("interrupt left a sampling process running");
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!barrier.wait());
+        assert!(barrier.track(&child).is_err());
     }
 }
