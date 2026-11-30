@@ -758,6 +758,14 @@ native_test! {
         };
         send(17, true);
         probing.recv_timeout(TIMEOUT).unwrap();
+        send(16, false);
+        receive(&delivery_line(&fault, "34", 17, false), &service.scheduler, &replies).unwrap();
+        for number in [16, 17] {
+            let reply = next_reply(&rx, "34", "gridthumb-delivery");
+            assert_eq!(reply["request_id"], number);
+            assert_eq!(reply["status"], "cancelled");
+        }
+        send(17, true); // An exact retry waits for the original probe receipt.
         send(18, false);
         service.cancel(&warm, "34", 17);
         fs::remove_dir_all(&old).unwrap();
@@ -813,49 +821,222 @@ native_test! {
     }
 }
 
+fn check_shared_cache_withdrawal(batch: bool) {
+    let service = Service::new(&["serve"]);
+    let warm = service.job("warm.avif");
+    service.submit(&warm, "34", 1);
+    service.expect_render(&warm);
+    service.delivered(&warm, "34", 1, None);
+    service.discard_finished_windows(&warm);
+
+    let fault = service.job("fault.avif");
+    let (old, allow_remove) = service.obstruct_cleanup(&fault, 1);
+    // The active decoder waits for the old tail after its first window.
+    // Both warm interests are queued when cleanup reports the failure.
+    let active = service.job("active.avif");
+    service.submit(&active, "12", 2);
+    service.expect_render(&active);
+    service.window(&active, Window::Opened(0));
+    if batch {
+        let body = serde_json::json!({"file": warm.file, "cache": warm.cache, "yazi_id": "34"});
+        submit_dds_message(&format!("{REQUEST_EVENT},0,90,{body}"), &service.scheduler).unwrap();
+    }
+    service.submit(&warm, "34", 17);
+    service.submit(&warm, "56", 42);
+    let (pause, checking, resume_check) = gate();
+    testing::CACHE_CHECKS
+        .lock()
+        .unwrap()
+        .insert(warm.cache.clone(), pause);
+    drop(allow_remove);
+    service.delivered(&active, "12", 2, Some(&old));
+    checking.recv_timeout(TIMEOUT).unwrap();
+    service.cancel(&warm, "34", 16);
+    assert_eq!(
+        request(&service.scheduler, &warm, "34", 17, false),
+        "accepted"
+    );
+    service.cancel(&warm, "34", 17);
+    assert_eq!(
+        request(&service.scheduler, &warm, "34", 17, false),
+        "cancelled"
+    );
+    assert_eq!(
+        request(&service.scheduler, &warm, "56", 42, false),
+        "accepted"
+    );
+    drop(resume_check);
+
+    let result = service.completion(&warm);
+    assert_eq!(result.outcome, ServiceJobOutcome::Reused);
+    assert_eq!(result.delivery_numbers, HashMap::from([("56".into(), 42)]));
+    let mut sent = Vec::new();
+    notify_yazi(&warm, &result, |receiver, event, json| {
+        sent.push((
+            receiver.to_owned(),
+            event.to_owned(),
+            serde_json::from_str::<serde_json::Value>(json)?,
+        ));
+        Ok(())
+    });
+    let mut expected = vec![(
+        "56".to_owned(),
+        "gridthumb-avif-ready".to_owned(),
+        serde_json::json!({
+            "cache": warm.cache, "file": warm.file, "session": session(), "request_id": 42
+        }),
+    )];
+    if batch {
+        expected.push((
+            "34".into(),
+            "gridthumb-avif-ready".into(),
+            serde_json::json!({
+                "cache": warm.cache, "file": warm.file
+            }),
+        ));
+    }
+    sent.sort_by(|a, b| a.0.cmp(&b.0));
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(sent, expected);
+    assert_eq!(
+        request(&service.scheduler, &warm, "34", 17, false),
+        "cancelled"
+    );
+    assert_eq!(request(&service.scheduler, &warm, "56", 42, false), "ready");
+}
+
 native_test! {
     fn withdrawing_one_number_during_shared_cache_validation_only_notifies_the_other() {
+        check_shared_cache_withdrawal(false);
+    }
+}
+
+native_test! {
+    fn a_batch_subscription_survives_the_same_receivers_numbered_withdrawal() {
+        check_shared_cache_withdrawal(true);
+    }
+}
+
+fn check_probe_queue_order(full: bool) {
+    let service = Service::new(&["serve"]);
+    let fault = service.job("fault.avif");
+    let (old, release) = service.obstruct_cleanup(&fault, 1);
+    service.submit(&fault, "12", 2);
+    drop(release);
+    service.delivered(&fault, "12", 2, Some(&old));
+
+    let active = service.job("active.avif");
+    let (entered, resume_worker) = service.pause_before_job(&active);
+    service.submit(&active, "34", 1);
+    entered.recv_timeout(TIMEOUT).unwrap();
+
+    let first = service.job("first.avif");
+    let (pause, probing, resume_probe) = gate();
+    testing::RECOVERY_PROBES
+        .lock()
+        .unwrap()
+        .insert(old.clone(), pause);
+    let (tx, rx) = mpsc::sync_channel(2);
+    receive(
+        &delivery_line(&first, "56", 3, false),
+        &service.scheduler,
+        &Replies(tx),
+    )
+    .unwrap();
+    probing.recv_timeout(TIMEOUT).unwrap();
+    // The active worker and the old temporary file account for two slots.
+    let mut later: Vec<_> = (0..if full { 8 } else { 2 })
+        .map(|i| {
+            let job = service.job(&format!("later-{i}.avif"));
+            let sender = (80 + i).to_string();
+            service.submit(&job, &sender, 1);
+            (job, sender)
+        })
+        .collect();
+    if full {
+        let reply = next_reply(&rx, "56", "gridthumb-delivery");
+        assert_eq!(reply["request_id"], 3);
+        assert_eq!(reply["status"], "busy");
+        // Free a slot before the probe returns. Eviction must stay terminal.
+        let (last, sender) = later.pop().unwrap();
+        service.cancel(&last, &sender, 1);
+        assert_eq!(
+            request(&service.scheduler, &last, &sender, 1, false),
+            "cancelled"
+        );
+    }
+    drop(resume_probe);
+    if !full {
+        let reply = next_reply(&rx, "56", "gridthumb-delivery");
+        assert_eq!(reply["request_id"], 3);
+        assert_eq!(reply["status"], "accepted");
+    }
+    for (job, sender) in &later {
+        assert_eq!(
+            request(&service.scheduler, job, sender, 1, false),
+            "accepted"
+        );
+    }
+    drop(resume_worker);
+    service.delivered(&active, "34", 1, Some(&old));
+    for (job, sender) in later.iter().rev() {
+        service.delivered(job, sender, 1, Some(&old));
+    }
+    if full {
+        assert_eq!(request(&service.scheduler, &first, "56", 3, false), "busy");
+    } else {
+        service.delivered(&first, "56", 3, Some(&old));
+    }
+}
+
+native_test! {
+    fn later_dds_requests_execute_before_the_paused_probe_request() {
+        check_probe_queue_order(false);
+    }
+}
+
+native_test! {
+    fn a_full_queue_evicts_the_older_probe_request() {
+        check_probe_queue_order(true);
+    }
+}
+
+native_test! {
+    fn historical_numbered_replays_leave_a_pending_legacy_f5_to_render_after_recovery() {
         let service = Service::new(&["serve"]);
         let warm = service.job("warm.avif");
-        service.submit(&warm, "34", 1);
+        service.submit(&warm, "34", 9);
         service.expect_render(&warm);
-        service.delivered(&warm, "34", 1, None);
+        service.delivered(&warm, "34", 9, None);
         service.discard_finished_windows(&warm);
-
         let fault = service.job("fault.avif");
-        let (old, allow_remove) = service.obstruct_cleanup(&fault, 1);
-        // The active decoder waits for the old tail after its first window.
-        // Both warm interests are queued when cleanup reports the failure.
-        let active = service.job("active.avif");
-        service.submit(&active, "12", 2);
-        service.expect_render(&active);
-        service.window(&active, Window::Opened(0));
-        service.submit(&warm, "34", 17);
-        service.submit(&warm, "56", 42);
-        let (pause, checking, resume_check) = gate();
-        testing::CACHE_CHECKS.lock().unwrap().insert(warm.cache.clone(), pause);
-        drop(allow_remove);
-        service.delivered(&active, "12", 2, Some(&old));
-        checking.recv_timeout(TIMEOUT).unwrap();
-        service.cancel(&warm, "34", 16);
-        assert_eq!(request(&service.scheduler, &warm, "34", 17, false), "accepted");
-        service.cancel(&warm, "34", 17);
-        assert_eq!(request(&service.scheduler, &warm, "34", 17, false), "cancelled");
-        assert_eq!(request(&service.scheduler, &warm, "56", 42, false), "accepted");
-        drop(resume_check);
+        let (old, release) = service.obstruct_cleanup(&fault, 1);
+        service.submit(&fault, "12", 2);
+        drop(release);
+        service.delivered(&fault, "12", 2, Some(&old));
 
+        let (pause, probing, resume_probe) = gate();
+        testing::RECOVERY_PROBES.lock().unwrap().insert(old.clone(), pause);
+        let refresh = serde_json::json!({"file": warm.file, "cache": warm.cache, "latest": true, "refresh": true});
+        submit_dds_message(&format!("{REQUEST_EVENT},0,34,{refresh}"), &service.scheduler).unwrap();
+        probing.recv_timeout(TIMEOUT).unwrap();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let replies = Replies(tx);
+        for (job, number) in [(&warm, 9), (&fault, 9), (&warm, 8)] {
+            receive(&delivery_line(job, "34", number, false), &service.scheduler, &replies).unwrap();
+        }
+        fs::remove_dir_all(&old).unwrap();
+        drop(resume_probe);
+        service.expect_render(&warm);
         let result = service.completion(&warm);
-        assert_eq!(result.outcome, ServiceJobOutcome::Reused);
-        assert_eq!(result.delivery_numbers, HashMap::from([("56".into(), 42)]));
-        let mut sent = Vec::new();
-        notify_yazi(&warm, &result, |receiver, event, json| {
-            sent.push((receiver.to_owned(), event.to_owned(), serde_json::from_str::<serde_json::Value>(json)?));
-            Ok(())
-        });
-        assert_eq!(sent, [("56".into(), "gridthumb-avif-ready".into(), serde_json::json!({
-            "cache": warm.cache, "file": warm.file, "session": session(), "request_id": 42
-        }))]);
-        assert_eq!(request(&service.scheduler, &warm, "34", 17, false), "cancelled");
-        assert_eq!(request(&service.scheduler, &warm, "56", 42, false), "ready");
+        assert_eq!(result.outcome, ServiceJobOutcome::Published);
+        assert_eq!(result.subscribers, ["34"]);
+        assert!(result.delivery_numbers.is_empty());
+        for (number, status) in [(9, "ready"), (9, "cancelled"), (8, "cancelled")] {
+            let reply = next_reply(&rx, "34", "gridthumb-delivery");
+            assert_eq!(reply["request_id"], number);
+            assert_eq!(reply["status"], status);
+        }
+        assert_quiet(&service.rendered);
     }
 }

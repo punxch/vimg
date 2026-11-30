@@ -60,78 +60,121 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
-    #[cfg(all(windows, feature = "in-process-decode"))]
-    pub(super) fn cancelled(number: u64, cache: PathBuf) -> Self {
-        Self {
-            number,
-            cache,
-            status: DeliveryStatus::Cancelled,
-            refresh: false,
-            updated: Instant::now(),
-        }
-    }
-
     pub(super) fn finish(&mut self, status: DeliveryStatus) {
         self.status = status;
         self.updated = Instant::now();
     }
 }
 
-impl Scheduler {
-    pub(super) fn deliver(
+enum RequestMatch {
+    Stale,
+    Replay,
+    Fresh,
+}
+
+fn classify_request(
+    number: u64,
+    cache: &Path,
+    last_number: u64,
+    last_cache: &Path,
+) -> RequestMatch {
+    use std::cmp::Ordering;
+    match number.cmp(&last_number) {
+        Ordering::Greater => RequestMatch::Fresh,
+        Ordering::Equal if cache == last_cache => RequestMatch::Replay,
+        _ => RequestMatch::Stale,
+    }
+}
+
+// A pending numbered request is the sender's newest interest. An unnumbered
+// request has no replay identity, so its sender may still query a prior receipt.
+impl Admission {
+    pub(super) fn replay(
         &self,
-        mut state: std::sync::MutexGuard<'_, QueueState>,
-        job: Job,
-        number: u64,
-        replies: &Replies,
-    ) -> SubmitResult {
-        let sender = job.yazi_id.as_ref().unwrap().clone();
-        if let Some(previous) = state.deliveries.get_mut(&sender) {
-            if number < previous.number
-                || (number == previous.number && job.cache != previous.cache)
-            {
-                drop(state);
-                replies.receipt(&sender, number, &DeliveryStatus::Cancelled);
-                return SubmitResult::Cancelled;
-            }
-            if number == previous.number {
+        state: &mut QueueState,
+    ) -> Option<(SubmitResult, Option<DeliveryStatus>)> {
+        let (number, _) = self.delivery.as_ref()?;
+        let sender = self.job.yazi_id.as_ref().unwrap();
+        let recorded = state.deliveries.get_mut(sender);
+        let last = recorded.as_deref().map(|d| (d.number, d.cache.as_path()));
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        let probing = state
+            .native_drain
+            .as_ref()
+            .and_then(|native| native.pending.as_ref())
+            .filter(|pending| pending.job.yazi_id.as_ref() == Some(sender))
+            .and_then(|pending| {
+                pending
+                    .delivery
+                    .as_ref()
+                    .map(|(number, _)| (*number, pending.job.cache.as_path()))
+            });
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        let last = probing.or(last);
+        let (last_number, last_cache) = last?;
+        match classify_request(*number, &self.job.cache, last_number, last_cache) {
+            RequestMatch::Stale => Some((SubmitResult::Cancelled, Some(DeliveryStatus::Cancelled))),
+            RequestMatch::Replay => {
+                #[cfg(all(windows, feature = "in-process-decode"))]
+                if probing.is_some() {
+                    return Some((SubmitResult::Probing, None));
+                }
+                let previous = recorded.unwrap();
                 previous.updated = Instant::now();
-                let status = previous.status.clone();
-                drop(state);
-                replies.receipt(&sender, number, &status);
-                return SubmitResult::Shared;
+                Some((SubmitResult::Shared, Some(previous.status.clone())))
             }
+            RequestMatch::Fresh => None,
         }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        state: &mut QueueState,
+        status: DeliveryStatus,
+    ) -> Option<Receipt> {
+        let Some((number, replies)) = self.delivery.take() else {
+            if self.latest
+                && let Some(sender) = &self.job.yazi_id
+            {
+                state.deliveries.remove(sender);
+            }
+            return None;
+        };
         state.deliveries.retain(|_, record| {
             record.status.pending() || record.updated.elapsed() < Duration::from_secs(300)
         });
-        // Admission, idempotency and the worker's completion are ordered by
-        // the same queue lock, including cache hits and concurrent F5 requests.
-        let cache = job.cache.clone();
-        let refresh = job.refresh_ids.get(&sender) == Some(&number);
-        let (result, interrupt) = self.admit(&mut state, job, true);
-        let status = if result == SubmitResult::Busy {
-            DeliveryStatus::Busy
-        } else {
-            DeliveryStatus::Accepted
-        };
+        let sender = self.job.yazi_id.as_ref().unwrap();
         state.deliveries.insert(
-            sender.to_owned(),
+            sender.clone(),
             Delivery {
                 number,
-                refresh,
-                cache,
+                cache: self.job.cache.clone(),
+                refresh: self.job.refresh_ids.get(sender) == Some(&number),
                 status: status.clone(),
                 updated: Instant::now(),
             },
         );
-        drop(state);
-        if let Some(handle) = interrupt {
-            handle.interrupt();
-        }
-        println!("[serve] DDS request: {}", result.protocol());
-        replies.receipt(&sender, number, &status);
-        result
+        Some(Receipt {
+            replies,
+            sender: sender.clone(),
+            number,
+            status,
+        })
+    }
+}
+
+// Format and send after releasing the queue lock.
+pub(super) struct Receipt {
+    replies: Replies,
+    sender: String,
+    number: u64,
+    status: DeliveryStatus,
+}
+
+impl Receipt {
+    pub(super) fn send(self) {
+        self.replies
+            .receipt(&self.sender, self.number, &self.status);
     }
 }
 
