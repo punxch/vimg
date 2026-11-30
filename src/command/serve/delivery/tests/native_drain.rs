@@ -4,7 +4,7 @@ use crate::command::{
     MediaDescriptor, Serve,
     frame_schedule::Rational,
     native_drain::testing::{self, Gate, Window},
-    serve::{CANCEL_EVENT, ServiceTask, notify_yazi, vcs_for_job},
+    serve::{CANCEL_EVENT, PING_EVENT, ServiceTask, notify_yazi, read_dds_stream, vcs_for_job},
 };
 use clap::Parser;
 use std::{
@@ -174,7 +174,7 @@ impl Service {
         .unwrap();
     }
 
-    fn pause(&self, job: &Job, after_exit: bool) -> mpsc::Sender<()> {
+    fn pause(&self, job: &Job, after_exit: bool, number: u64) -> mpsc::Sender<()> {
         let (point, entered, release) = gate();
         let mut hooks = self.hooks.lock().unwrap();
         let hook = hooks.entry(job.cache.clone()).or_default();
@@ -184,7 +184,7 @@ impl Service {
             hook.eof = Some(point);
         }
         drop(hooks);
-        self.submit(job, "12", 1);
+        self.submit(job, "12", number);
         entered.recv_timeout(TIMEOUT).unwrap();
         self.expect_render(job);
         release
@@ -205,7 +205,7 @@ impl Service {
         (entered, resume)
     }
 
-    fn obstruct_cleanup(&self, job: &Job) -> (PathBuf, mpsc::Sender<()>) {
+    fn obstruct_cleanup(&self, job: &Job, number: u64) -> (PathBuf, mpsc::Sender<()>) {
         let (before_remove, at_remove, allow_remove) = gate();
         self.hooks
             .lock()
@@ -213,9 +213,9 @@ impl Service {
             .entry(job.cache.clone())
             .or_default()
             .before_remove = Some(before_remove);
-        let release = self.pause(job, true);
+        let release = self.pause(job, true, number);
         let old = self.temporary_outputs().pop().unwrap();
-        self.cancel(job, "12", 1);
+        self.cancel(job, "12", number);
         drop(release);
         self.cancelled(job);
         at_remove.recv_timeout(TIMEOUT).unwrap();
@@ -356,7 +356,7 @@ native_test! {
         for args in [["serve", "--jobs", "2"], ["serve", "--capture-backend", "ffmpeg"]] {
             let service = Service::new(&args);
             let job = service.job("sync.avif");
-            let release = service.pause(&job, false);
+            let release = service.pause(&job, false, 1);
             service.cancel(&job, "12", 1);
             assert_quiet(&service.completed);
             drop(release);
@@ -370,7 +370,7 @@ native_test! {
     fn shared_native_encoder_finishes_for_the_remaining_subscriber() {
         let service = Service::new(&["serve"]);
         let job = service.job("shared.avif");
-        let release = service.pause(&job, false);
+        let release = service.pause(&job, false, 1);
         service.submit(&job, "34", 42);
         service.cancel(&job, "12", 1);
         drop(release);
@@ -384,7 +384,7 @@ native_test! {
 fn check_reselection(after_exit: bool) {
     let service = Service::new(&["serve"]);
     let job = service.job("same.avif");
-    let release = service.pause(&job, after_exit);
+    let release = service.pause(&job, after_exit, 1);
     let old = service.temporary_outputs();
     assert_eq!(old.len(), 1);
     let reader = fs::OpenOptions::new()
@@ -444,7 +444,7 @@ native_test! {
         let a = service.job("a.avif");
         let b = service.job("b.avif");
         let c = service.job("c.avif");
-        let release = service.pause(&a, false);
+        let release = service.pause(&a, false, 1);
         service.submit(&b, "12", 2);
         service.cancelled(&a);
         // A capture may have emitted its exit events while the encoder was gated.
@@ -483,7 +483,7 @@ native_test! {
         service.discard_finished_windows(&warm);
         let a = service.job("a.avif");
         let b = service.job("b.avif");
-        let (old, allow_remove) = service.obstruct_cleanup(&a);
+        let (old, allow_remove) = service.obstruct_cleanup(&a, 1);
         service.submit(&a, "12", 2);
         service.submit(&b, "34", 1);
         service.expect_render(&b);
@@ -514,7 +514,7 @@ native_test! {
     fn full_queue_evicts_an_unreserved_key_and_delivers_failed_to_the_fault_key_waiter() {
         let service = Service::new(&["serve"]);
         let a = service.job("fault.avif");
-        let (old, allow_remove) = service.obstruct_cleanup(&a);
+        let (old, allow_remove) = service.obstruct_cleanup(&a, 1);
         service.submit(&a, "12", 2);
         drop(allow_remove);
         service.delivered(&a, "12", 2, Some(&old));
@@ -557,7 +557,7 @@ native_test! {
         let mut a = service.job("old.avif");
         a.cache = relative.join("old.avif");
         let b = service.job("next.avif");
-        let (old, allow_remove) = service.obstruct_cleanup(&a);
+        let (old, allow_remove) = service.obstruct_cleanup(&a, 1);
         let (pause, entered, resume) = gate();
         service.after_delivery.lock().unwrap().insert(b.cache.clone(), pause);
         service.submit(&a, "12", 2);
@@ -603,7 +603,7 @@ native_test! {
 
             let a = service.job("fault.avif");
             let b = service.job("active.avif");
-            let (old, allow_remove) = service.obstruct_cleanup(&a);
+            let (old, allow_remove) = service.obstruct_cleanup(&a, 1);
             service.submit(&a, "12", 2);
             let (slow_check, checking, finish_check) = gate();
             testing::CACHE_CHECKS.lock().unwrap().insert(warm.cache.clone(), slow_check);
@@ -660,7 +660,7 @@ native_test! {
         let service = Service::new(&["serve"]);
         let a = service.job("fault.avif");
         let b = service.job("active.avif");
-        let (old, allow_remove) = service.obstruct_cleanup(&a);
+        let (old, allow_remove) = service.obstruct_cleanup(&a, 1);
         service.submit(&a, "12", 2);
         drop(allow_remove);
         service.delivered(&a, "12", 2, Some(&old));
@@ -681,5 +681,181 @@ native_test! {
         service.expect_render(&b);
         service.delivered(&b, "56", 23, None);
         assert_eq!(request(&service.scheduler, &b, "34", 11, false), "failed");
+    }
+}
+
+native_test! {
+    fn paused_recovery_probe_keeps_one_dds_stream_responsive() {
+        use std::io::{BufReader, Write, pipe};
+
+        let service = Service::new(&["serve"]);
+        let fault = service.job("fault.avif");
+        let (old, allow_remove) = service.obstruct_cleanup(&fault, 1);
+        service.submit(&fault, "12", 2);
+        drop(allow_remove);
+        service.delivered(&fault, "12", 2, Some(&old));
+
+        let (pause, probing, resume_probe) = gate();
+        testing::RECOVERY_PROBES.lock().unwrap().insert(old.clone(), pause);
+        let (reader, mut writer) = pipe().unwrap();
+        let scheduler = Arc::clone(&service.scheduler);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let reader = thread::spawn(move || read_dds_stream(BufReader::new(reader), &scheduler, &Replies(tx)));
+        writeln!(writer, "{}", delivery_line(&fault, "12", 3, false)).unwrap();
+        probing.recv_timeout(TIMEOUT).unwrap();
+
+        let peer = service.job("peer.avif");
+        let (entered, resume_worker) = service.pause_before_job(&peer);
+        let line = delivery_line(&peer, "34", 11, false);
+        writeln!(writer, "{line}").unwrap();
+        let accepted = next_reply(&rx, "34", "gridthumb-delivery");
+        assert_eq!(accepted["status"], "accepted");
+        assert_eq!(accepted["request_id"], 11);
+        entered.recv_timeout(TIMEOUT).unwrap();
+        let cancel = serde_json::json!({"cache": peer.cache, "request_id": 11});
+        writeln!(writer, "{CANCEL_EVENT},0,34,{cancel}").unwrap();
+        writeln!(writer, "{line}").unwrap();
+        let cancelled = next_reply(&rx, "34", "gridthumb-delivery");
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["request_id"], 11);
+        writeln!(writer, "{PING_EVENT},0,34,{{\"token\":91}}").unwrap();
+        assert_eq!(next_reply(&rx, "34", "gridthumb-service-ready")["token"], 91);
+
+        fs::remove_dir_all(&old).unwrap();
+        drop(resume_probe);
+        let fresh = next_reply(&rx, "12", "gridthumb-delivery");
+        assert_eq!(fresh["status"], "accepted");
+        assert_eq!(fresh["request_id"], 3);
+        drop(resume_worker);
+        service.expect_render(&fault);
+        service.delivered(&fault, "12", 3, None);
+        assert_eq!(request(&service.scheduler, &peer, "34", 11, false), "cancelled");
+        drop(writer);
+        reader.join().unwrap();
+    }
+}
+
+native_test! {
+    fn same_key_reselection_during_a_probe_keeps_the_numbered_refresh() {
+        let service = Service::new(&["serve"]);
+        let warm = service.job("warm.avif");
+        service.submit(&warm, "34", 1);
+        service.expect_render(&warm);
+        service.delivered(&warm, "34", 1, None);
+        service.discard_finished_windows(&warm);
+        let fault = service.job("fault.avif");
+        let (old, release) = service.obstruct_cleanup(&fault, 1);
+        service.submit(&fault, "12", 2);
+        drop(release);
+        service.delivered(&fault, "12", 2, Some(&old));
+
+        let (pause, probing, resume_probe) = gate();
+        testing::RECOVERY_PROBES.lock().unwrap().insert(old.clone(), pause);
+        let (tx, rx) = mpsc::sync_channel(3);
+        let replies = Replies(tx);
+        let send = |number, refresh| {
+            receive(&delivery_line(&warm, "34", number, refresh), &service.scheduler, &replies).unwrap();
+        };
+        send(17, true);
+        probing.recv_timeout(TIMEOUT).unwrap();
+        send(18, false);
+        service.cancel(&warm, "34", 17);
+        fs::remove_dir_all(&old).unwrap();
+        drop(resume_probe);
+        for (number, status) in [(17, "cancelled"), (18, "accepted")] {
+            let reply = next_reply(&rx, "34", "gridthumb-delivery");
+            assert_eq!(reply["request_id"], number);
+            assert_eq!(reply["status"], status);
+        }
+        service.expect_render(&warm);
+        service.delivered(&warm, "34", 18, None);
+        assert_eq!(saved_receipts(&warm), serde_json::json!({"34":17}));
+    }
+}
+
+native_test! {
+    fn late_probe_for_an_earlier_failure_cannot_release_the_same_key_or_revive_a_withdrawal() {
+        let service = Service::new(&["serve"]);
+        let fault = service.job("same.avif");
+        let (old, release) = service.obstruct_cleanup(&fault, 1);
+        service.submit(&fault, "12", 2);
+        drop(release);
+        service.delivered(&fault, "12", 2, Some(&old));
+        // Keep the handle that the cleanup thread passes back with its result.
+        let original = Arc::clone(&service.scheduler.state.lock().unwrap().native_drain.as_ref().unwrap().failure);
+        fs::remove_dir_all(&old).unwrap();
+        let other = service.job("recovered.avif");
+        service.submit(&other, "34", 1);
+        service.expect_render(&other);
+        service.delivered(&other, "34", 1, None);
+        service.discard_finished_windows(&other);
+
+        let (current, release) = service.obstruct_cleanup(&fault, 3);
+        service.submit(&fault, "12", 4);
+        drop(release);
+        service.delivered(&fault, "12", 4, Some(&current));
+        let (pause, probing, resume_probe) = gate();
+        testing::RECOVERY_PROBES.lock().unwrap().insert(current.clone(), pause);
+        let (tx, rx) = mpsc::sync_channel(2);
+        receive(&delivery_line(&fault, "12", 5, false), &service.scheduler, &Replies(tx)).unwrap();
+        probing.recv_timeout(TIMEOUT).unwrap();
+        service.scheduler.finish_probe(&original, true);
+        service.cancel(&fault, "12", 5);
+        let reply = next_reply(&rx, "12", "gridthumb-delivery");
+        assert_eq!(reply["request_id"], 5);
+        assert_eq!(reply["status"], "cancelled");
+        drop(resume_probe);
+
+        service.submit(&fault, "56", 7);
+        service.delivered(&fault, "56", 7, Some(&current));
+        assert_eq!(request(&service.scheduler, &fault, "12", 5, false), "cancelled");
+        assert_quiet(&service.rendered);
+    }
+}
+
+native_test! {
+    fn withdrawing_one_number_during_shared_cache_validation_only_notifies_the_other() {
+        let service = Service::new(&["serve"]);
+        let warm = service.job("warm.avif");
+        service.submit(&warm, "34", 1);
+        service.expect_render(&warm);
+        service.delivered(&warm, "34", 1, None);
+        service.discard_finished_windows(&warm);
+
+        let fault = service.job("fault.avif");
+        let (old, allow_remove) = service.obstruct_cleanup(&fault, 1);
+        // The active decoder waits for the old tail after its first window.
+        // Both warm interests are queued when cleanup reports the failure.
+        let active = service.job("active.avif");
+        service.submit(&active, "12", 2);
+        service.expect_render(&active);
+        service.window(&active, Window::Opened(0));
+        service.submit(&warm, "34", 17);
+        service.submit(&warm, "56", 42);
+        let (pause, checking, resume_check) = gate();
+        testing::CACHE_CHECKS.lock().unwrap().insert(warm.cache.clone(), pause);
+        drop(allow_remove);
+        service.delivered(&active, "12", 2, Some(&old));
+        checking.recv_timeout(TIMEOUT).unwrap();
+        service.cancel(&warm, "34", 16);
+        assert_eq!(request(&service.scheduler, &warm, "34", 17, false), "accepted");
+        service.cancel(&warm, "34", 17);
+        assert_eq!(request(&service.scheduler, &warm, "34", 17, false), "cancelled");
+        assert_eq!(request(&service.scheduler, &warm, "56", 42, false), "accepted");
+        drop(resume_check);
+
+        let result = service.completion(&warm);
+        assert_eq!(result.outcome, ServiceJobOutcome::Reused);
+        assert_eq!(result.delivery_numbers, HashMap::from([("56".into(), 42)]));
+        let mut sent = Vec::new();
+        notify_yazi(&warm, &result, |receiver, event, json| {
+            sent.push((receiver.to_owned(), event.to_owned(), serde_json::from_str::<serde_json::Value>(json)?));
+            Ok(())
+        });
+        assert_eq!(sent, [("56".into(), "gridthumb-avif-ready".into(), serde_json::json!({
+            "cache": warm.cache, "file": warm.file, "session": session(), "request_id": 42
+        }))]);
+        assert_eq!(request(&service.scheduler, &warm, "34", 17, false), "cancelled");
+        assert_eq!(request(&service.scheduler, &warm, "56", 42, false), "ready");
     }
 }

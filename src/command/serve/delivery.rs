@@ -1,4 +1,4 @@
-use super::{Job, Scheduler, SubmitResult, publish_yazi_event};
+use super::{Admission, Job, QueueState, Scheduler, SubmitResult, publish_yazi_event};
 use anyhow::{Context, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -15,11 +15,11 @@ pub(super) fn session() -> &'static str {
     SESSION.get_or_init(|| format!("{:016x}", fastrand::u64(..)))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) enum DeliveryStatus {
     Accepted,
     #[cfg(all(windows, feature = "in-process-decode"))]
-    CheckingCache,
+    CheckingCache(super::Withdrawals),
     Ready,
     Busy,
     Failed(Arc<str>),
@@ -31,7 +31,7 @@ impl DeliveryStatus {
         match self {
             Self::Accepted => "accepted",
             #[cfg(all(windows, feature = "in-process-decode"))]
-            Self::CheckingCache => "accepted",
+            Self::CheckingCache(_) => "accepted",
             Self::Ready => "ready",
             Self::Busy => "busy",
             Self::Failed(_) => "failed",
@@ -43,7 +43,7 @@ impl DeliveryStatus {
         match self {
             Self::Accepted => true,
             #[cfg(all(windows, feature = "in-process-decode"))]
-            Self::CheckingCache => true,
+            Self::CheckingCache(_) => true,
             _ => false,
         }
     }
@@ -60,6 +60,17 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    pub(super) fn cancelled(number: u64, cache: PathBuf) -> Self {
+        Self {
+            number,
+            cache,
+            status: DeliveryStatus::Cancelled,
+            refresh: false,
+            updated: Instant::now(),
+        }
+    }
+
     pub(super) fn finish(&mut self, status: DeliveryStatus) {
         self.status = status;
         self.updated = Instant::now();
@@ -67,17 +78,28 @@ impl Delivery {
 }
 
 impl Scheduler {
-    fn deliver(&self, mut job: Job, sender: &str, number: u64) -> DeliveryStatus {
-        let mut state = self.lock_for_admission(Some((sender, number)));
-        if let Some(previous) = state.deliveries.get_mut(sender) {
+    pub(super) fn deliver(
+        &self,
+        mut state: std::sync::MutexGuard<'_, QueueState>,
+        job: Job,
+        number: u64,
+        replies: &Replies,
+    ) -> SubmitResult {
+        let sender = job.yazi_id.as_ref().unwrap().clone();
+        if let Some(previous) = state.deliveries.get_mut(&sender) {
             if number < previous.number
                 || (number == previous.number && job.cache != previous.cache)
             {
-                return DeliveryStatus::Cancelled;
+                drop(state);
+                replies.receipt(&sender, number, &DeliveryStatus::Cancelled);
+                return SubmitResult::Cancelled;
             }
             if number == previous.number {
                 previous.updated = Instant::now();
-                return previous.status.clone();
+                let status = previous.status.clone();
+                drop(state);
+                replies.receipt(&sender, number, &status);
+                return SubmitResult::Shared;
             }
         }
         state.deliveries.retain(|_, record| {
@@ -86,11 +108,7 @@ impl Scheduler {
         // Admission, idempotency and the worker's completion are ordered by
         // the same queue lock, including cache hits and concurrent F5 requests.
         let cache = job.cache.clone();
-        job.yazi_id = Some(sender.to_owned());
-        let refresh = std::mem::take(&mut job.force_refresh);
-        if refresh {
-            job.refresh_ids.insert(sender.to_owned(), number);
-        }
+        let refresh = job.refresh_ids.get(&sender) == Some(&number);
         let (result, interrupt) = self.admit(&mut state, job, true);
         let status = if result == SubmitResult::Busy {
             DeliveryStatus::Busy
@@ -112,7 +130,8 @@ impl Scheduler {
             handle.interrupt();
         }
         println!("[serve] DDS request: {}", result.protocol());
-        status
+        replies.receipt(&sender, number, &status);
+        result
     }
 }
 
@@ -134,22 +153,37 @@ pub(super) fn receive(line: &str, scheduler: &Scheduler, replies: &Replies) -> a
         .as_u64()
         .filter(|n| *n > 0)
         .context("missing request id")?;
-    let job = Job::from_value(&body).context("invalid preview delivery")?;
-    let status = scheduler.deliver(job, sender, number);
-    let mut receipt = serde_json::json!({
-        "session": session(), "request_id": number, "status": status.name()
-    });
-    if let DeliveryStatus::Failed(error) = status {
-        receipt["error"] = error.as_ref().into();
+    let mut job = Job::from_value(&body).context("invalid preview delivery")?;
+    job.yazi_id = Some(sender.to_owned());
+    if std::mem::take(&mut job.force_refresh) {
+        job.refresh_ids.insert(sender.to_owned(), number);
     }
-    replies.send(sender, RECEIPT, receipt.to_string())
+    scheduler.submit_admission(Admission {
+        job,
+        latest: true,
+        delivery: Some((number, replies.clone())),
+    });
+    Ok(())
 }
 
 // A slow ya pub-to cannot stall admission or cancellation on the ya sub pipe.
 // Both handshake and delivery replies can be requested again if the queue fills.
+#[derive(Clone)]
 pub(super) struct Replies(mpsc::SyncSender<(String, &'static str, String)>);
 
 impl Replies {
+    pub(super) fn receipt(&self, sender: &str, number: u64, status: &DeliveryStatus) {
+        let mut body = serde_json::json!({
+            "session": session(), "request_id": number, "status": status.name()
+        });
+        if let DeliveryStatus::Failed(error) = status {
+            body["error"] = error.as_ref().into();
+        }
+        if let Err(error) = self.send(sender, RECEIPT, body.to_string()) {
+            eprintln!("[serve] Cannot send delivery receipt: {error}");
+        }
+    }
+
     pub(super) fn start(ya: &Path) -> anyhow::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<(String, &'static str, String)>(32);
         let ya = ya.to_owned();
@@ -222,24 +256,37 @@ mod tests {
         number: u64,
         refresh: bool,
     ) -> serde_json::Value {
-        let body = serde_json::json!({
-            "session":session(), "request_id":number, "file":job.file, "cache":job.cache,
-            "yazi_id":"999", "refresh":refresh
-        });
         let (tx, rx) = mpsc::sync_channel(1);
         receive(
-            &format!("{SUBMIT},0,{sender},{body}"),
+            &delivery_line(job, sender, number, refresh),
             scheduler,
             &Replies(tx),
         )
         .unwrap();
-        let (receiver, event, reply) = rx.try_recv().unwrap();
-        assert_eq!(receiver, sender);
-        assert_eq!(event, RECEIPT);
-        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let reply = next_reply(&rx, sender, RECEIPT);
         assert_eq!(reply["request_id"], number);
         assert_eq!(reply["session"], session());
         reply
+    }
+
+    fn delivery_line(job: &Job, sender: &str, number: u64, refresh: bool) -> String {
+        let body = serde_json::json!({
+            "session":session(), "request_id":number, "file":job.file, "cache":job.cache,
+            "yazi_id":"999", "refresh":refresh
+        });
+        format!("{SUBMIT},0,{sender},{body}")
+    }
+
+    fn next_reply(
+        rx: &mpsc::Receiver<(String, &'static str, String)>,
+        sender: &str,
+        event: &str,
+    ) -> serde_json::Value {
+        let (receiver, kind, json) = rx
+            .recv_timeout(Duration::from_secs(8))
+            .expect("timed out waiting for DDS reply");
+        assert_eq!((receiver.as_str(), kind), (sender, event));
+        serde_json::from_str(&json).unwrap()
     }
 
     fn complete(scheduler: &Scheduler, job: &Job, renders: &mut usize) -> ServiceCompletion {

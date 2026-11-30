@@ -1,5 +1,5 @@
 #[cfg(all(windows, feature = "in-process-decode"))]
-use super::native_drain::{CleanupFailure, NativeDrain};
+use super::native_drain::{CleanupFailure, FailureGeneration, NativeDrain};
 use super::vcs::{PreviewInterrupts, PreviewRun};
 mod delivery;
 use crate::command;
@@ -176,6 +176,13 @@ impl Job {
         self.force_refresh || !self.refresh_ids.is_empty()
     }
 
+    fn inherit_refresh(&mut self, previous: &mut Job) {
+        self.force_refresh |= previous.force_refresh;
+        for (sender, number) in previous.refresh_ids.drain() {
+            self.refresh_ids.entry(sender).or_insert(number);
+        }
+    }
+
     fn file_name(&self) -> &str {
         self.file
             .file_name()
@@ -207,7 +214,10 @@ struct NativeService {
     drain: Arc<NativeDrain>,
     // Only a fresh admission after removal replaces this cell. A worker
     // waking from an earlier wait keeps the original terminal result.
-    failure: Arc<std::sync::OnceLock<CleanupFailure>>,
+    failure: FailureGeneration,
+    probing: bool,
+    // The request that asked for a probe has not taken a queue slot yet.
+    pending: Option<Admission>,
 }
 
 struct ActiveJob {
@@ -229,31 +239,38 @@ enum ServiceTask {
 struct CleanupWaiters {
     job: Job,
     error: Arc<str>,
-    check_cache: bool,
+    withdrawals: Option<Withdrawals>,
     subscribers: Vec<String>,
     delivery_numbers: HashMap<String, u64>,
 }
 
 #[cfg(all(windows, feature = "in-process-decode"))]
+type Withdrawals = Arc<Mutex<HashSet<String>>>;
+
+#[cfg(all(windows, feature = "in-process-decode"))]
 impl CleanupWaiters {
     fn resolve(
-        self,
+        mut self,
         scheduler: &Scheduler,
         policy: command::CaptureBackendPolicy,
     ) -> (Job, ServiceCompletion) {
-        let outcome = if self.check_cache && cache_is_current(&self.job, policy) {
+        let outcome = if self.withdrawals.is_some() && cache_is_current(&self.job, policy) {
             ServiceJobOutcome::Reused
         } else {
             ServiceJobOutcome::Failed(self.error.to_string())
         };
-        if self.check_cache {
+        if let Some(withdrawals) = self.withdrawals {
             let status = outcome.delivery_status();
             let mut state = scheduler.state.lock().unwrap();
+            let withdrawn = withdrawals.lock().unwrap();
+            self.subscribers.retain(|id| !withdrawn.contains(id));
+            self.delivery_numbers
+                .retain(|id, _| !withdrawn.contains(id));
             for (id, number) in &self.delivery_numbers {
                 if let Some(record) = state.deliveries.get_mut(id)
                     && record.number == *number
                     && record.cache == self.job.cache
-                    && record.status == DeliveryStatus::CheckingCache
+                    && matches!(&record.status, DeliveryStatus::CheckingCache(check) if Arc::ptr_eq(check, &withdrawals))
                 {
                     record.finish(status.clone());
                 }
@@ -275,12 +292,20 @@ struct Scheduler {
     ready: Condvar,
 }
 
+struct Admission {
+    job: Job,
+    latest: bool,
+    delivery: Option<(u64, Replies)>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SubmitResult {
     Queued,
     Shared,
     Busy,
     Cancelled,
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    Probing,
 }
 
 impl SubmitResult {
@@ -290,6 +315,8 @@ impl SubmitResult {
             Self::Shared => "shared",
             Self::Busy => "busy",
             Self::Cancelled => "cancelled",
+            #[cfg(all(windows, feature = "in-process-decode"))]
+            Self::Probing => "probing",
         }
     }
 }
@@ -297,27 +324,37 @@ impl SubmitResult {
 impl Scheduler {
     #[cfg(all(windows, feature = "in-process-decode"))]
     fn enable_native_drain(self: &Arc<Self>) -> std::io::Result<()> {
+        let recovery = Arc::downgrade(self);
         let scheduler = Arc::downgrade(self);
-        let drain = NativeDrain::start(move |cache, fault| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                let mut state = scheduler.state.lock().unwrap();
-                state.finish(cache, DeliveryStatus::Cancelled);
-                if let Some(fault) = fault {
-                    state
-                        .native_drain
-                        .as_ref()
-                        .unwrap()
-                        .failure
-                        .set(fault.clone())
-                        .unwrap();
-                    state.freeze_cleanup_waiters(&fault);
+        let drain = NativeDrain::start(
+            move |cache, fault| {
+                if let Some(scheduler) = scheduler.upgrade() {
+                    let mut state = scheduler.state.lock().unwrap();
+                    state.finish(cache, DeliveryStatus::Cancelled);
+                    if let Some(fault) = fault {
+                        state
+                            .native_drain
+                            .as_ref()
+                            .unwrap()
+                            .failure
+                            .set(fault.clone())
+                            .unwrap();
+                        state.freeze_cleanup_waiters(&fault);
+                    }
+                    scheduler.ready.notify_one();
                 }
-                scheduler.ready.notify_one();
-            }
-        })?;
+            },
+            move |generation, removed| {
+                if let Some(scheduler) = recovery.upgrade() {
+                    scheduler.finish_probe(&generation, removed);
+                }
+            },
+        )?;
         self.state.lock().unwrap().native_drain = Some(NativeService {
             drain,
             failure: Arc::default(),
+            probing: false,
+            pending: None,
         });
         Ok(())
     }
@@ -327,7 +364,26 @@ impl Scheduler {
     }
 
     fn submit_inner(&self, job: Job, latest: bool) -> SubmitResult {
-        let mut state = self.lock_for_admission(None);
+        self.submit_admission(Admission {
+            job,
+            latest,
+            delivery: None,
+        })
+    }
+
+    fn apply_admission(
+        &self,
+        mut state: std::sync::MutexGuard<'_, QueueState>,
+        admission: Admission,
+    ) -> SubmitResult {
+        let Admission {
+            job,
+            latest,
+            delivery,
+        } = admission;
+        if let Some((number, replies)) = delivery {
+            return self.deliver(state, job, number, &replies);
+        }
         // A legacy interactive client may reuse a previously negotiated DDS ID.
         if latest && let Some(sender) = &job.yazi_id {
             state.deliveries.remove(sender);
@@ -346,7 +402,16 @@ impl Scheduler {
         job: Job,
         latest: bool,
     ) -> (SubmitResult, Option<PreviewInterrupts>) {
-        let interrupt = if latest
+        let interrupt = Self::replace_interest(state, &job, latest);
+        (self.enqueue_or_share(state, job, latest), interrupt)
+    }
+
+    fn replace_interest(
+        state: &mut QueueState,
+        job: &Job,
+        latest: bool,
+    ) -> Option<PreviewInterrupts> {
+        if latest
             && let Some(id) = &job.yazi_id
             && state
                 .previews
@@ -357,36 +422,108 @@ impl Scheduler {
             remove_orphaned_preview(state, &previous)
         } else {
             None
-        };
-        (self.enqueue_or_share(state, job, latest), interrupt)
+        }
     }
 
-    fn lock_for_admission(
-        &self,
-        _request: Option<(&str, u64)>,
-    ) -> std::sync::MutexGuard<'_, QueueState> {
+    fn submit_admission(&self, admission: Admission) -> SubmitResult {
         let state = self.state.lock().unwrap();
+        // Only the requester of the outstanding probe waits for its result.
+        // Other senders can use the current generation, including its normal
+        // admission limit, cancellation and replay, until removal is confirmed.
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        let mut state = state;
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if let Some(native) = &mut state.native_drain
+            && let Some(pending) = &native.pending
+            && admission.latest
+            && pending.latest
+            && admission.job.yazi_id == pending.job.yazi_id
+        {
+            if let (Some((number, replies)), Some((previous, _))) =
+                (&admission.delivery, &pending.delivery)
+            {
+                if number < previous
+                    || (number == previous && admission.job.cache != pending.job.cache)
+                {
+                    drop(state);
+                    replies.receipt(
+                        admission.job.yazi_id.as_deref().unwrap(),
+                        *number,
+                        &DeliveryStatus::Cancelled,
+                    );
+                    return SubmitResult::Cancelled;
+                }
+                if number == previous {
+                    // The original receipt goes to this same DDS sender once the probe finishes.
+                    return SubmitResult::Probing;
+                }
+            }
+            // Neither request has taken a queue slot. Keep only the latest
+            // selection, carrying a same-key F5 forward to the actual render.
+            let mut previous = native.pending.take().unwrap();
+            let mut admission = admission;
+            if previous.job.cache == admission.job.cache {
+                admission.job.inherit_refresh(&mut previous.job);
+            }
+            let interrupt = Self::replace_interest(&mut state, &admission.job, admission.latest);
+            state.native_drain.as_mut().unwrap().pending = Some(admission);
+            drop(state);
+            if let Some(handle) = interrupt {
+                handle.interrupt();
+            }
+            if let Some((number, replies)) = previous.delivery {
+                replies.receipt(
+                    previous.job.yazi_id.as_deref().unwrap(),
+                    number,
+                    &DeliveryStatus::Cancelled,
+                );
+            }
+            return SubmitResult::Probing;
+        }
         #[cfg(all(windows, feature = "in-process-decode"))]
         if let Some(native) = &state.native_drain
             && native.failure.get().is_some()
-            && _request.is_none_or(|(id, n)| state.deliveries.get(id).is_none_or(|d| n > d.number))
+            && !native.probing
+            && admission.delivery.as_ref().is_none_or(|(number, _)| {
+                state
+                    .deliveries
+                    .get(admission.job.yazi_id.as_ref().unwrap())
+                    .is_none_or(|d| *number > d.number)
+            })
+            && native.drain.request_probe(&native.failure)
         {
-            let generation = Arc::clone(&native.failure);
+            let interrupt = Self::replace_interest(&mut state, &admission.job, admission.latest);
+            let native = state.native_drain.as_mut().unwrap();
+            native.probing = true;
+            native.pending = Some(admission);
             drop(state);
-            let fault = generation.get().unwrap();
-            let removed = fault.temporary_removed();
-            let mut state = self.state.lock().unwrap();
-            if removed
-                && let Some(native) = &mut state.native_drain
-                && Arc::ptr_eq(&generation, &native.failure)
-            {
-                native.failure = Arc::default();
-                state.freeze_cleanup_waiters(fault);
-                self.ready.notify_one();
+            if let Some(handle) = interrupt {
+                handle.interrupt();
             }
-            return state;
+            return SubmitResult::Probing;
         }
-        state
+        self.apply_admission(state, admission)
+    }
+
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    fn finish_probe(&self, generation: &FailureGeneration, removed: bool) {
+        let mut state = self.state.lock().unwrap();
+        let Some(native) = &mut state.native_drain else {
+            return;
+        };
+        if !Arc::ptr_eq(&native.failure, generation) {
+            return;
+        }
+        native.probing = false;
+        let pending = native.pending.take();
+        if removed {
+            native.failure = Arc::default();
+            state.freeze_cleanup_waiters(generation.get().unwrap());
+            self.ready.notify_one();
+        }
+        if let Some(request) = pending {
+            self.apply_admission(state, request);
+        }
     }
 
     fn enqueue_or_share(&self, state: &mut QueueState, mut job: Job, latest: bool) -> SubmitResult {
@@ -401,13 +538,8 @@ impl Scheduler {
                 if let Some(pending) = pending {
                     // An ordinary reselection may have superseded a sender's
                     // delivery record, but its F5 still belongs to this render.
-                    let mut refresh_ids = std::mem::take(&mut pending.refresh_ids);
-                    refresh_ids.extend(job.refresh_ids.drain());
-                    *pending = Job {
-                        force_refresh: pending.force_refresh || job.force_refresh,
-                        refresh_ids,
-                        ..job.clone()
-                    };
+                    job.inherit_refresh(pending);
+                    *pending = job.clone();
                 } else {
                     // The current writer has already started. Refresh in a successor.
                     state.reruns.insert(job.cache.clone(), job.clone());
@@ -461,7 +593,7 @@ impl Scheduler {
                 state.subscribers.remove(&evicted.cache);
                 for delivery in state.deliveries.values_mut() {
                     if delivery.cache == evicted.cache
-                        && delivery.status == DeliveryStatus::Accepted
+                        && matches!(delivery.status, DeliveryStatus::Accepted)
                     {
                         delivery.finish(DeliveryStatus::Busy);
                     }
@@ -481,31 +613,71 @@ impl Scheduler {
 
     fn cancel_preview(&self, id: &str, cache: &Path, request_id: Option<u64>) {
         let mut state = self.state.lock().unwrap();
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if let Some(native) = &mut state.native_drain
+            && let Some(pending) = &native.pending
+            && pending.latest
+            && pending.job.yazi_id.as_deref() == Some(id)
+            && pending.job.cache == cache
+            && request_id.is_none_or(|n| {
+                pending
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|(number, _)| n == *number)
+            })
+        {
+            let pending = native.pending.take().unwrap();
+            let interrupt = state
+                .previews
+                .remove(id)
+                .and_then(|previous| remove_orphaned_preview(&mut state, &previous));
+            if let Some((number, replies)) = pending.delivery {
+                state.deliveries.insert(
+                    id.to_owned(),
+                    Delivery::cancelled(number, pending.job.cache),
+                );
+                drop(state);
+                replies.receipt(id, number, &DeliveryStatus::Cancelled);
+            } else {
+                state.deliveries.remove(id);
+                drop(state);
+            }
+            if let Some(handle) = interrupt {
+                handle.interrupt();
+            }
+            return;
+        }
         let delivery = state.deliveries.get_mut(id).filter(|d| d.cache == cache);
         if request_id.is_some() && request_id != delivery.as_ref().map(|d| d.number) {
             return;
         }
-        if let Some(delivery) = delivery
-            && (delivery.status == DeliveryStatus::Accepted
-                || matches!(
-                    delivery.status,
-                    DeliveryStatus::Ready | DeliveryStatus::Busy
-                ))
-        {
-            delivery.finish(DeliveryStatus::Cancelled);
+        if let Some(delivery) = delivery {
+            match &delivery.status {
+                #[cfg(all(windows, feature = "in-process-decode"))]
+                DeliveryStatus::CheckingCache(withdrawals) => {
+                    withdrawals.lock().unwrap().insert(id.to_owned());
+                    delivery.finish(DeliveryStatus::Cancelled);
+                }
+                DeliveryStatus::Accepted | DeliveryStatus::Ready | DeliveryStatus::Busy => {
+                    delivery.finish(DeliveryStatus::Cancelled);
+                }
+                _ => {}
+            }
         }
         // A delayed cancellation for an older preview cannot cancel its successor.
-        if state
+        let interrupt = if state
             .previews
             .get(id)
             .is_some_and(|current| current == cache)
         {
             state.previews.remove(id);
-            let interrupt = remove_orphaned_preview(&mut state, cache);
-            drop(state);
-            if let Some(handle) = interrupt {
-                handle.interrupt();
-            }
+            remove_orphaned_preview(&mut state, cache)
+        } else {
+            None
+        };
+        drop(state);
+        if let Some(handle) = interrupt {
+            handle.interrupt();
         }
     }
 
@@ -530,7 +702,7 @@ impl Scheduler {
             // Refreshes admitted after dequeue belong to a successor.
             for (sender, delivery) in &state.deliveries {
                 if delivery.refresh
-                    && delivery.status == DeliveryStatus::Accepted
+                    && matches!(delivery.status, DeliveryStatus::Accepted)
                     && delivery.cache == job.cache
                 {
                     job.refresh_ids.insert(sender.clone(), delivery.number);
@@ -621,7 +793,7 @@ impl QueueState {
         for id in &subscribers {
             if let Some(d) = self.deliveries.get_mut(id)
                 && d.cache == cache
-                && d.status == DeliveryStatus::Accepted
+                && matches!(d.status, DeliveryStatus::Accepted)
             {
                 d.finish(status.clone());
                 numbers.insert(id.clone(), d.number);
@@ -645,9 +817,10 @@ impl QueueState {
             if !self.active.contains_key(&job.cache) {
                 self.jobs.remove(&job.cache);
             }
-            let check_cache = job.cache != fault.key && !job.force_refresh;
-            let status = if check_cache {
-                DeliveryStatus::CheckingCache
+            let withdrawals: Option<Withdrawals> =
+                (job.cache != fault.key && !job.force_refresh).then(Arc::default);
+            let status = if let Some(check) = &withdrawals {
+                DeliveryStatus::CheckingCache(Arc::clone(check))
             } else {
                 DeliveryStatus::Failed(Arc::clone(&error))
             };
@@ -655,7 +828,7 @@ impl QueueState {
             if !subscribers.is_empty() {
                 self.cleanup_waiters.push_back(CleanupWaiters {
                     job,
-                    check_cache,
+                    withdrawals,
                     error: Arc::clone(&error),
                     subscribers,
                     delivery_numbers,
@@ -783,37 +956,40 @@ fn receive_yazi_requests(scheduler: Arc<Scheduler>, ya: &Path) -> anyhow::Result
             .context("Cannot read messages from `ya sub`")?;
         println!("[serve] Subscribed to Yazi DDS event {REQUEST_EVENT}");
 
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(line) if line.split(',').next() == Some(PING_EVENT) => {
-                    let response = service_response(&line).and_then(|(receiver, body)| {
-                        replies.send(receiver, SERVICE_READY_EVENT, body)
-                    });
-                    if let Err(error) = response {
-                        eprintln!("[serve] Cannot answer service probe: {error}");
-                    }
-                }
-                Ok(line) if line.split(',').next() == Some(delivery::SUBMIT) => {
-                    if let Err(error) = delivery::receive(&line, &scheduler, &replies) {
-                        eprintln!("[serve] Cannot handle preview delivery: {error}");
-                    }
-                }
-                Ok(line) => match submit_dds_message(&line, &scheduler) {
-                    Ok(result) => println!("[serve] DDS request: {}", result.protocol()),
-                    Err(error) => eprintln!("[serve] Invalid DDS request: {error}"),
-                },
-                Err(error) => {
-                    eprintln!("[serve] Cannot read Yazi DDS: {error}");
-                    break;
-                }
-            }
-        }
+        read_dds_stream(BufReader::new(stdout), &scheduler, &replies);
 
         match child.wait() {
             Ok(status) => eprintln!("[serve] `ya sub` disconnected ({status}); retrying"),
             Err(error) => eprintln!("[serve] Cannot wait for `ya sub`: {error}; retrying"),
         }
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn read_dds_stream(input: impl BufRead, scheduler: &Scheduler, replies: &Replies) {
+    for line in input.lines() {
+        match line {
+            Ok(line) if line.split(',').next() == Some(PING_EVENT) => {
+                let response = service_response(&line)
+                    .and_then(|(receiver, body)| replies.send(receiver, SERVICE_READY_EVENT, body));
+                if let Err(error) = response {
+                    eprintln!("[serve] Cannot answer service probe: {error}");
+                }
+            }
+            Ok(line) if line.split(',').next() == Some(delivery::SUBMIT) => {
+                if let Err(error) = delivery::receive(&line, scheduler, replies) {
+                    eprintln!("[serve] Cannot handle preview delivery: {error}");
+                }
+            }
+            Ok(line) => match submit_dds_message(&line, scheduler) {
+                Ok(result) => println!("[serve] DDS request: {}", result.protocol()),
+                Err(error) => eprintln!("[serve] Invalid DDS request: {error}"),
+            },
+            Err(error) => {
+                eprintln!("[serve] Cannot read Yazi DDS: {error}");
+                break;
+            }
+        }
     }
 }
 

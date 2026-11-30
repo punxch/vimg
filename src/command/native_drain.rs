@@ -88,7 +88,17 @@ impl fmt::Display for CleanupFailure {
 impl std::error::Error for CleanupFailure {}
 
 impl CleanupFailure {
-    pub fn temporary_removed(&self) -> bool {
+    fn temporary_removed(&self) -> bool {
+        #[cfg(test)]
+        {
+            let gate = testing::RECOVERY_PROBES
+                .lock()
+                .unwrap()
+                .remove(&self.temporary);
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+        }
         fs::symlink_metadata(&self.temporary).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     }
 }
@@ -133,7 +143,14 @@ fn clean(key: &Path, tail: NativeTail) -> Option<CleanupFailure> {
 pub(super) struct NativeDrain {
     cleanup: Arc<Cleanup>,
     cancelled: Event,
-    jobs: mpsc::SyncSender<(PathBuf, NativeTail)>,
+    jobs: mpsc::SyncSender<CleanupTask>,
+}
+
+pub(super) type FailureGeneration = Arc<OnceLock<CleanupFailure>>;
+
+enum CleanupTask {
+    Finish(PathBuf, NativeTail),
+    Probe(FailureGeneration),
 }
 
 type FinishJob = dyn Fn(&Path, Option<CleanupFailure>) + Send + Sync;
@@ -153,19 +170,26 @@ impl Cleanup {
 impl NativeDrain {
     pub fn start(
         finish_job: impl Fn(&Path, Option<CleanupFailure>) + Send + Sync + 'static,
+        finish_probe: impl Fn(FailureGeneration, bool) + Send + 'static,
     ) -> io::Result<Arc<Self>> {
         let cleanup = Arc::new(Cleanup {
             finished: Event::new(true)?,
             finish_job: Box::new(finish_job),
         });
         let cancelled = Event::new(false)?;
-        let (jobs, rx) = mpsc::sync_channel::<(PathBuf, NativeTail)>(1);
+        let (jobs, rx) = mpsc::sync_channel(1);
         let worker = Arc::clone(&cleanup);
         thread::Builder::new()
             .name("gridthumb-svt-cleanup".into())
             .spawn(move || {
-                for (key, tail) in rx {
-                    worker.finish(&key, tail);
+                for task in rx {
+                    match task {
+                        CleanupTask::Finish(key, tail) => worker.finish(&key, tail),
+                        CleanupTask::Probe(generation) => {
+                            let removed = generation.get().unwrap().temporary_removed();
+                            finish_probe(generation, removed);
+                        }
+                    }
                 }
             })?;
         Ok(Arc::new(Self {
@@ -173,6 +197,12 @@ impl NativeDrain {
             cancelled,
             cleanup,
         }))
+    }
+
+    pub fn request_probe(&self, generation: &FailureGeneration) -> bool {
+        self.jobs
+            .try_send(CleanupTask::Probe(Arc::clone(generation)))
+            .is_ok()
     }
 
     /// Called when the sole foreground worker takes a job, under the queue lock.
@@ -241,8 +271,12 @@ impl NativeRun {
             return false;
         };
         self.drain.cleanup.finished.reset();
-        if let Err(error) = self.drain.jobs.send((key.to_owned(), tail)) {
-            self.drain.cleanup.finish(key, error.0.1);
+        if let Err(mpsc::SendError(CleanupTask::Finish(_, tail))) = self
+            .drain
+            .jobs
+            .send(CleanupTask::Finish(key.to_owned(), tail))
+        {
+            self.drain.cleanup.finish(key, tail);
         }
         true
     }
@@ -263,6 +297,8 @@ pub(super) mod testing {
     }
 
     pub static CACHE_CHECKS: LazyLock<Mutex<HashMap<PathBuf, Gate>>> =
+        LazyLock::new(Mutex::default);
+    pub static RECOVERY_PROBES: LazyLock<Mutex<HashMap<PathBuf, Gate>>> =
         LazyLock::new(Mutex::default);
 
     impl Gate {
