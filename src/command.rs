@@ -8,6 +8,8 @@ mod frame_schedule;
 mod join;
 #[cfg(feature = "in-process-decode")]
 mod libav;
+#[cfg(all(windows, feature = "in-process-decode"))]
+mod native_drain;
 mod preview;
 mod print_completions;
 mod probe;

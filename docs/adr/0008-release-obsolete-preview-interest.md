@@ -32,9 +32,21 @@ existing preview and does not display the newly published animated cache.
 Keep legacy/batch subscriptions separate from interactive interest, including
 anonymous batch requests. A shared job survives while any requester remains.
 A running job cancels cooperatively once its last requester leaves. It keeps
-its worker and cache reservation through cleanup. Renewed interest in the same
-cache schedules one successor. Once publication begins, the writer completes
-the AVIF and manifest together with respect to cancellation.
+its cache reservation and admission slot through cleanup. Renewed interest in
+the same cache schedules one successor. Once publication begins, the writer
+completes the AVIF and manifest together with respect to cancellation.
+
+In a Windows service with one worker, a libav preview that has submitted all
+grids to its in-process SVT encoder can transfer the encoder thread and its
+temporary AVIF to a cleanup thread. A withdrawal wakes the worker even if it
+is already waiting for encoder exit. The cleanup thread joins the encoder and
+removes the temporary file before releasing the key. While that cleanup is in
+progress, a different preview can start its first physical libav window. The
+remaining windows and encoder allocation wait for cleanup, including encoder
+allocation for a one-window clip. Withdrawing the new preview wakes that wait
+and stops its first decoder. Other backends wait before starting their attempt.
+Earlier cancellations and services with multiple workers finish cleanup on
+their worker.
 
 ## Consequences
 

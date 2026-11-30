@@ -168,6 +168,8 @@ impl Replies {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    mod native_drain;
     use super::*;
     use crate::command::{
         CaptureBackendPolicy,

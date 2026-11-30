@@ -252,6 +252,7 @@ type AuthorityRecords = Arc<Mutex<Vec<Option<Vec<SourceSelection>>>>>;
 pub(super) fn start(
     plan: &CapturePlan,
     authority: bool,
+    wait_for_cleanup: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<Box<dyn CaptureAttempt>> {
     ffmpeg::init().context("initializing software libav")?;
     let proto = proto_config();
@@ -267,31 +268,36 @@ pub(super) fn start(
     let _ = plan.concurrency();
 
     let window_count = plan.windows().len();
-    let mut receivers = Vec::with_capacity(window_count);
-    let mut workers = Vec::with_capacity(window_count);
     let records = authority.then(|| Arc::new(Mutex::new(vec![None; window_count])));
     let ready = Arc::new(FrameReady::default());
-    for (window, schedule) in plan
+    // Own each decoder as it starts so an interrupted first window is also
+    // disconnected and joined on the early return below.
+    let mut attempt = LibavCaptureAttempt {
+        workers: Vec::with_capacity(window_count),
+        records,
+        ready: Arc::clone(&ready),
+    };
+    let windows = plan
         .windows()
         .iter()
         .copied()
-        .zip(plan.schedules().iter().cloned())
-    {
+        .zip(plan.schedules().iter().cloned());
+    start_windows(windows, wait_for_cleanup, |(window, schedule)| {
         let (sender, receiver) = sync_channel(2);
         let sender = FrameSender {
             sender: Some(sender),
             ready: Arc::clone(&ready),
         };
-        receivers.push(receiver);
+        ready.frames.lock().unwrap().receivers.push(receiver);
         let video = plan.video().to_owned();
         let dimensions = plan.frame_dimensions();
-        let records = records.clone();
+        let records = attempt.records.clone();
         let mut proto_for_worker = proto.clone();
         if proto.dump_dir.is_some() {
             proto_for_worker.dump_slots = plan.slots_for_window(window.capture_index());
         }
         let hw_device_for_worker = hw_device.clone();
-        workers.push(thread::spawn(move || {
+        attempt.workers.push(thread::spawn(move || {
             let result = decode_capture(DecodeRequest {
                 video: &video,
                 capture_index: window.capture_index(),
@@ -309,13 +315,45 @@ pub(super) fn start(
             }
             result
         }));
+    })?;
+    Ok(Box::new(attempt))
+}
+
+// Delay fan-out and encoder allocation, including for a single-window clip.
+fn start_windows<W>(
+    mut windows: impl Iterator<Item = W>,
+    after_first: impl FnOnce() -> anyhow::Result<()>,
+    mut start: impl FnMut(W),
+) -> anyhow::Result<()> {
+    if let Some(first) = windows.next() {
+        start(first);
+        after_first()?;
+        windows.for_each(start);
     }
-    ready.frames.lock().unwrap().receivers = receivers;
-    Ok(Box::new(LibavCaptureAttempt {
-        workers,
-        records,
-        ready,
-    }))
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_gate_releases_only_the_first_physical_window_until_it_opens() {
+    use std::cell::RefCell;
+    for window_count in [1, 3, 9] {
+        for cancelled in [false, true] {
+            let started = RefCell::new(Vec::new());
+            let result = start_windows(
+                0..window_count,
+                || {
+                    assert_eq!(*started.borrow(), [0]);
+                    anyhow::ensure!(!cancelled, "preview cancelled");
+                    Ok(())
+                },
+                |index| started.borrow_mut().push(index),
+            );
+            assert_eq!(result.is_err(), cancelled);
+            let expected = if cancelled { 1 } else { window_count };
+            assert_eq!(started.into_inner(), (0..expected).collect::<Vec<_>>());
+        }
+    }
 }
 
 pub(super) fn availability(plan: &CapturePlan) -> anyhow::Result<()> {

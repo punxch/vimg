@@ -139,8 +139,11 @@ and a queued job with no remaining requester is removed. Hovering another file
 or switching tabs also sends `vimg-gridthumb-cancel` with the previous `cache`,
 including when the new file already has a cache or needs no video preview.
 When the last requester leaves, a running job stops at a capture or encoding
-checkpoint. Its worker cleans up before starting another job. Selecting the
-same cache again during cleanup schedules a fresh run. A job that has already
+checkpoint. On Windows with one service worker, a cancelled native preview
+that has submitted all frames can finish SVT-AV1 cleanup in the background.
+The next preview can start one libav sampling window while the old encoder
+drains. Selecting the same cache again during cleanup schedules a fresh run
+after the old temporary file has been removed. A job that has already
 started publishing finishes installing its AVIF and manifest. Shared requests from other
 instances and ordinary requests without `latest` remain intact; `gridthumb send`
 keeps its batch behavior. Interactive interest and cancellation use the DDS

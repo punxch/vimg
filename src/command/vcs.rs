@@ -91,6 +91,8 @@ pub struct Vcs {
 /// Publication and cancellation compete for a single transition. Once the
 /// completed AVIF is being installed, its manifest must also be finalized.
 pub(super) struct PreviewRun {
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    pub(super) native: Option<super::native_drain::NativeRun>,
     phase: AtomicU8,
     interrupts: Option<Mutex<PreviewInterrupts>>,
     #[cfg(all(test, windows))]
@@ -123,6 +125,8 @@ impl PreviewRun {
 
     fn standalone() -> Self {
         Self {
+            #[cfg(all(windows, feature = "in-process-decode"))]
+            native: None,
             phase: AtomicU8::new(Self::RENDERING),
             interrupts: None,
             #[cfg(all(test, windows))]
@@ -149,6 +153,10 @@ impl PreviewRun {
                 Ordering::Relaxed,
             )
             .ok()?;
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if let Some(run) = &self.native {
+            run.cancel();
+        }
         Some(std::mem::take(&mut *interrupts))
     }
 
@@ -488,7 +496,7 @@ struct StreamTimings {
     encoder_write: Duration,
 }
 
-struct TempOutputCleanup {
+pub(super) struct TempOutputCleanup {
     path: PathBuf,
     armed: bool,
 }
@@ -500,6 +508,27 @@ impl TempOutputCleanup {
 
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    pub(super) fn remove_before_releasing_key(mut self) {
+        let mut delay = Duration::from_millis(10);
+        loop {
+            match fs::remove_file(&self.path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => {
+                    if delay == Duration::from_millis(10) {
+                        eprintln!("[serve] Waiting to remove {}: {error}", self.path.display());
+                    }
+                    // A Windows reader can briefly deny delete sharing. Keep
+                    // the cleanup reservation while it still holds the file.
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+            }
+        }
+        self.disarm();
     }
 }
 
@@ -872,7 +901,15 @@ fn run_vcs_attempt(
     )?;
 
     context.spinner.set_message("Extracting");
-    let stream = capture.start(backend, context.authority_manifest.is_some())?;
+    let stream = capture.start(backend, context.authority_manifest.is_some(), || {
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if let Some(run) = &context.control.native
+            && run.has_previous()
+        {
+            run.wait_for_previous()?;
+        }
+        Ok(())
+    })?;
     context
         .control
         .attach_capture(stream.interrupt_handle())
@@ -930,6 +967,29 @@ fn run_vcs_attempt(
     context.spinner.set_message("Joining");
     let stream_timings =
         write_stream_frames(&stream, vcs.columns, context, &mut encoder, &mut authority)?;
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    let native_wait = if backend == command::CaptureBackendPolicy::Libav
+        && let Some(run) = &context.control.native
+        && let GridEncoder::InProcess(native) = &mut encoder
+    {
+        let started = Instant::now();
+        if let Some(thread) = native
+            .finish_or_defer(run)
+            .map_err(command::CaptureAttemptError::fatal)?
+        {
+            drop(encoder);
+            run.retain(super::native_drain::NativeTail {
+                encoder: thread,
+                temporary: temp_output,
+            });
+            return Err(command::CaptureAttemptError::fatal(anyhow::anyhow!(
+                "preview cancelled"
+            )));
+        }
+        started.elapsed()
+    } else {
+        Duration::ZERO
+    };
     context
         .control
         .checkpoint()
@@ -944,6 +1004,8 @@ fn run_vcs_attempt(
         },
         context.control,
     )?;
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    let encoder_tail = native_wait + encoder_tail;
     let capture_completion = stream.finish()?;
 
     Ok(VcsAttempt {

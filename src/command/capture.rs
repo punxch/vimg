@@ -510,6 +510,7 @@ impl Capture {
         &self,
         policy: CaptureBackendPolicy,
         authority: bool,
+        wait_for_cleanup: impl Fn() -> anyhow::Result<()>,
     ) -> Result<CaptureStream<'_>, CaptureBackendFailure> {
         let availability_started = Instant::now();
         match policy {
@@ -532,12 +533,18 @@ impl Capture {
         }
         let availability = availability_started.elapsed();
         let setup_started = Instant::now();
+        if policy != CaptureBackendPolicy::Libav {
+            wait_for_cleanup()
+                .map_err(|error| CaptureBackendFailure::attempt(policy, "cleanup", error))?;
+        }
         let inner: Box<dyn CaptureAttempt> = match policy {
             CaptureBackendPolicy::Ffmpeg => FfmpegCaptureBackend
                 .start(&self.plan, authority)
                 .map_err(|error| CaptureBackendFailure::attempt(policy, "setup", error))?,
-            CaptureBackendPolicy::Libav => libav_attempt(&self.plan, authority)
-                .map_err(|error| CaptureBackendFailure::attempt(policy, "setup", error))?,
+            CaptureBackendPolicy::Libav => {
+                libav_attempt(&self.plan, authority, wait_for_cleanup)
+                    .map_err(|error| CaptureBackendFailure::attempt(policy, "setup", error))?
+            }
             CaptureBackendPolicy::VideoToolbox => videotoolbox_attempt(&self.plan, authority)
                 .map_err(|error| CaptureBackendFailure::attempt(policy, "setup", error))?,
             CaptureBackendPolicy::Auto => unreachable!("auto was rejected before setup"),
@@ -563,12 +570,20 @@ fn libav_availability(_: &CapturePlan) -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "in-process-decode")]
-fn libav_attempt(plan: &CapturePlan, authority: bool) -> anyhow::Result<Box<dyn CaptureAttempt>> {
-    crate::command::libav::start(plan, authority)
+fn libav_attempt(
+    plan: &CapturePlan,
+    authority: bool,
+    wait_for_cleanup: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<Box<dyn CaptureAttempt>> {
+    crate::command::libav::start(plan, authority, wait_for_cleanup)
 }
 
 #[cfg(not(feature = "in-process-decode"))]
-fn libav_attempt(_: &CapturePlan, _: bool) -> anyhow::Result<Box<dyn CaptureAttempt>> {
+fn libav_attempt(
+    _: &CapturePlan,
+    _: bool,
+    _: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<Box<dyn CaptureAttempt>> {
     anyhow::bail!("Capture backend libav is unavailable: rebuild with --features in-process-decode")
 }
 
@@ -1260,7 +1275,7 @@ mod tests {
             Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
 
         let error = capture
-            .start(CaptureBackendPolicy::Libav, false)
+            .start(CaptureBackendPolicy::Libav, false, || Ok(()))
             .err()
             .expect("feature-off libav policy must be unavailable");
 
@@ -1277,7 +1292,7 @@ mod tests {
             Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
 
         let error = capture
-            .start(CaptureBackendPolicy::VideoToolbox, false)
+            .start(CaptureBackendPolicy::VideoToolbox, false, || Ok(()))
             .err()
             .expect("unsupported VideoToolbox policy must be unavailable");
 
@@ -1295,7 +1310,7 @@ mod tests {
         let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
 
         let error = capture
-            .start(CaptureBackendPolicy::Libav, false)
+            .start(CaptureBackendPolicy::Libav, false, || Ok(()))
             .err()
             .expect("unsupported codec must be unavailable before libav starts");
 
@@ -1313,7 +1328,7 @@ mod tests {
         let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
 
         let error = capture
-            .start(CaptureBackendPolicy::VideoToolbox, false)
+            .start(CaptureBackendPolicy::VideoToolbox, false, || Ok(()))
             .err()
             .expect("unsupported codec must be unavailable before VideoToolbox starts");
 
@@ -1561,7 +1576,7 @@ mod tests {
                 started.borrow_mut().push(backend);
                 if backend != CaptureBackendPolicy::Ffmpeg {
                     return capture
-                        .start(backend, false)
+                        .start(backend, false, || Ok(()))
                         .map(|_| unreachable!())
                         .map_err(Into::into);
                 }
@@ -1589,7 +1604,9 @@ mod tests {
         extract.number = 1;
         extract.vfilter = Some("trim=end_frame=1".to_owned());
         let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
-        let stream = capture.start(CaptureBackendPolicy::Ffmpeg, false).unwrap();
+        let stream = capture
+            .start(CaptureBackendPolicy::Ffmpeg, false, || Ok(()))
+            .unwrap();
         let first = stream.recv().unwrap();
         for index in 1..stream.plan().capture_frames() {
             let frame = stream.recv().unwrap();
@@ -1604,7 +1621,9 @@ mod tests {
     fn ffmpeg_capture_stream_emits_complete_preview_frames_and_authority() {
         let capture =
             Capture::plan(&preview_extract("sample/input.mkv"), Some(160), None, false).unwrap();
-        let stream = capture.start(CaptureBackendPolicy::Ffmpeg, true).unwrap();
+        let stream = capture
+            .start(CaptureBackendPolicy::Ffmpeg, true, || Ok(()))
+            .unwrap();
         let plan = stream.plan();
         let capture_count = plan.capture_count();
         let capture_frames = plan.capture_frames();

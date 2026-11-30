@@ -184,6 +184,8 @@ impl Job {
 
 #[derive(Default)]
 struct QueueState {
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    native_drain: Option<Arc<super::native_drain::NativeDrain>>,
     deliveries: HashMap<String, Delivery>,
     jobs: HashSet<PathBuf>,
     // Legacy/batch requests remain subscribed until completion. Interactive
@@ -221,6 +223,18 @@ impl SubmitResult {
 }
 
 impl Scheduler {
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    fn enable_native_drain(self: &Arc<Self>) -> std::io::Result<()> {
+        let scheduler = Arc::downgrade(self);
+        let drain = super::native_drain::NativeDrain::start(move |cache| {
+            if let Some(scheduler) = scheduler.upgrade() {
+                scheduler.finish_with_status(cache, DeliveryStatus::Cancelled);
+            }
+        })?;
+        self.state.lock().unwrap().native_drain = Some(drain);
+        Ok(())
+    }
+
     fn submit(&self, job: Job) -> SubmitResult {
         self.submit_inner(job, false)
     }
@@ -377,9 +391,14 @@ impl Scheduler {
                 }
             }
         }
-        state
-            .active
-            .insert(job.cache.clone(), Arc::new(PreviewRun::for_service()));
+        let run = PreviewRun::for_service();
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        let run = {
+            let mut run = run;
+            run.native = state.native_drain.as_ref().map(|drain| drain.next());
+            run
+        };
+        state.active.insert(job.cache.clone(), Arc::new(run));
         job
     }
 
@@ -464,10 +483,7 @@ impl Serve {
             return Ok(());
         };
         self.configure_cpu_policy();
-        let scheduler = Arc::new(Scheduler {
-            state: Mutex::new(QueueState::default()),
-            ready: Condvar::new(),
-        });
+        let scheduler = self.scheduler();
         for worker_id in 1..=usize::from(self.jobs) {
             let worker_scheduler = Arc::clone(&scheduler);
             let capture_backend = self.capture_backend;
@@ -483,6 +499,25 @@ impl Serve {
             self.jobs
         );
         receive_yazi_requests(scheduler, &self.ya)
+    }
+
+    fn scheduler(&self) -> Arc<Scheduler> {
+        let scheduler = Arc::new(Scheduler {
+            state: Mutex::new(QueueState::default()),
+            ready: Condvar::new(),
+        });
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if self.jobs == 1
+            && matches!(
+                self.capture_backend,
+                command::CaptureBackendPolicy::Auto | command::CaptureBackendPolicy::Libav
+            )
+            && std::env::var_os("VIMG_SUBPROCESS_ENCODER").is_none()
+            && let Err(error) = scheduler.enable_native_drain()
+        {
+            eprintln!("[serve] Using synchronous encoder cleanup: {error}");
+        }
+        scheduler
     }
 
     fn configure_cpu_policy(&self) {
@@ -725,6 +760,19 @@ fn complete_job(
         ServiceJobOutcome::Cancelled => DeliveryStatus::Cancelled,
         ServiceJobOutcome::Failed(_) => DeliveryStatus::Failed,
     };
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    if outcome == ServiceJobOutcome::Cancelled
+        && control
+            .native
+            .as_ref()
+            .is_some_and(|run| run.hand_off(&job.cache))
+    {
+        return ServiceCompletion {
+            outcome,
+            subscribers: Vec::new(),
+            delivery_numbers: HashMap::new(),
+        };
+    }
     let (subscribers, delivery_numbers) = scheduler.finish_with_status(&job.cache, status);
     ServiceCompletion {
         outcome,
