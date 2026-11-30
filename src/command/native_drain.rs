@@ -5,7 +5,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -87,61 +87,46 @@ impl fmt::Display for CleanupFailure {
 
 impl std::error::Error for CleanupFailure {}
 
-struct Cleanup {
-    finished: Event,
-    failure: Mutex<Option<CleanupFailure>>,
+impl CleanupFailure {
+    pub fn temporary_removed(&self) -> bool {
+        fs::symlink_metadata(&self.temporary).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    }
 }
 
-impl Cleanup {
-    fn clean(&self, key: &Path, tail: NativeTail) {
-        if let Some(encoder) = tail.encoder {
-            let _ = encoder.join();
-        }
-        #[cfg(test)]
-        if let Some(gate) = tail.before_remove {
-            gate.wait();
-        }
-        let mut delay = Duration::from_millis(10);
-        loop {
-            match fs::remove_file(&tail.temporary) {
-                Ok(()) => return,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-                // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION.
-                Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
-                    if delay == Duration::from_millis(10) {
-                        eprintln!(
-                            "[serve] Waiting to remove {}: {e}",
-                            tail.temporary.display()
-                        );
-                    }
-                    thread::sleep(delay);
-                    delay = (delay * 2).min(Duration::from_secs(1));
+fn clean(key: &Path, tail: NativeTail) -> Option<CleanupFailure> {
+    if let Some(encoder) = tail.encoder {
+        let _ = encoder.join();
+    }
+    #[cfg(test)]
+    if let Some(gate) = tail.before_remove {
+        gate.wait();
+    }
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match fs::remove_file(&tail.temporary) {
+            Ok(()) => return None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION.
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                if delay == Duration::from_millis(10) {
+                    eprintln!(
+                        "[serve] Waiting to remove {}: {e}",
+                        tail.temporary.display()
+                    );
                 }
-                Err(e) => {
-                    let fault = CleanupFailure {
-                        key: key.to_owned(),
-                        temporary: tail.temporary,
-                        reason: e.to_string(),
-                    };
-                    eprintln!("[serve] {fault}");
-                    *self.failure.lock().unwrap() = Some(fault);
-                    return;
-                }
+                thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+            Err(e) => {
+                let fault = CleanupFailure {
+                    key: key.to_owned(),
+                    temporary: tail.temporary,
+                    reason: e.to_string(),
+                };
+                eprintln!("[serve] {fault}");
+                return Some(fault);
             }
         }
-    }
-
-    fn failure(&self) -> Option<CleanupFailure> {
-        // Only the rendering worker checks for recovery. Admission can read
-        // the reservation without waiting for filesystem I/O on this path.
-        let fault = self.failure.lock().unwrap().clone()?;
-        if fs::symlink_metadata(&fault.temporary)
-            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        {
-            self.failure.lock().unwrap().take();
-            return None;
-        }
-        Some(fault)
     }
 }
 
@@ -151,11 +136,27 @@ pub(super) struct NativeDrain {
     jobs: mpsc::SyncSender<(PathBuf, NativeTail)>,
 }
 
+type FinishJob = dyn Fn(&Path, Option<CleanupFailure>) + Send + Sync;
+
+struct Cleanup {
+    finished: Event,
+    finish_job: Box<FinishJob>,
+}
+
+impl Cleanup {
+    fn finish(&self, key: &Path, tail: NativeTail) {
+        (self.finish_job)(key, clean(key, tail));
+        self.finished.set();
+    }
+}
+
 impl NativeDrain {
-    pub fn start(finish_job: impl Fn(&Path) + Send + 'static) -> io::Result<Arc<Self>> {
+    pub fn start(
+        finish_job: impl Fn(&Path, Option<CleanupFailure>) + Send + Sync + 'static,
+    ) -> io::Result<Arc<Self>> {
         let cleanup = Arc::new(Cleanup {
             finished: Event::new(true)?,
-            failure: Mutex::default(),
+            finish_job: Box::new(finish_job),
         });
         let cancelled = Event::new(false)?;
         let (jobs, rx) = mpsc::sync_channel::<(PathBuf, NativeTail)>(1);
@@ -164,9 +165,7 @@ impl NativeDrain {
             .name("gridthumb-svt-cleanup".into())
             .spawn(move || {
                 for (key, tail) in rx {
-                    worker.clean(&key, tail);
-                    finish_job(&key);
-                    worker.finished.set();
+                    worker.finish(&key, tail);
                 }
             })?;
         Ok(Arc::new(Self {
@@ -177,27 +176,20 @@ impl NativeDrain {
     }
 
     /// Called when the sole foreground worker takes a job, under the queue lock.
-    pub fn next(self: &Arc<Self>) -> NativeRun {
+    pub fn next(self: &Arc<Self>, failure: Arc<OnceLock<CleanupFailure>>) -> NativeRun {
         self.cancelled.reset();
         NativeRun {
             drain: Arc::clone(self),
+            failure,
             previous: !self.cleanup.finished.is_set(),
             tail: Mutex::default(),
         }
-    }
-
-    pub fn reserved_key(&self) -> Option<PathBuf> {
-        self.cleanup
-            .failure
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|fault| fault.key.clone())
     }
 }
 
 pub(super) struct NativeRun {
     drain: Arc<NativeDrain>,
+    failure: Arc<OnceLock<CleanupFailure>>,
     previous: bool,
     tail: Mutex<Option<NativeTail>>,
 }
@@ -214,7 +206,7 @@ impl NativeRun {
     }
 
     pub fn failure(&self) -> Option<CleanupFailure> {
-        self.drain.cleanup.failure()
+        self.failure.get().cloned()
     }
 
     pub fn wait_for_previous(&self) -> anyhow::Result<()> {
@@ -250,9 +242,7 @@ impl NativeRun {
         };
         self.drain.cleanup.finished.reset();
         if let Err(error) = self.drain.jobs.send((key.to_owned(), tail)) {
-            self.drain.cleanup.clean(key, error.0.1);
-            self.drain.cleanup.finished.set();
-            return false;
+            self.drain.cleanup.finish(key, error.0.1);
         }
         true
     }

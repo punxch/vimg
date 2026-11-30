@@ -4,7 +4,7 @@ use crate::command::{
     MediaDescriptor, Serve,
     frame_schedule::Rational,
     native_drain::testing::{self, Gate, Window},
-    serve::{CANCEL_EVENT, notify_yazi, vcs_for_job},
+    serve::{CANCEL_EVENT, ServiceTask, notify_yazi, vcs_for_job},
 };
 use clap::Parser;
 use std::{
@@ -30,6 +30,7 @@ fn gate() -> (Gate, mpsc::Receiver<()>, mpsc::Sender<()>) {
 
 #[derive(Default)]
 struct Hooks {
+    before_job: Option<Gate>,
     eof: Option<Gate>,
     before_publish: Option<Gate>,
     before_remove: Option<Gate>,
@@ -40,6 +41,7 @@ struct Service {
     scheduler: Arc<Scheduler>,
     root: PathBuf,
     hooks: Arc<Mutex<HashMap<PathBuf, Hooks>>>,
+    after_delivery: Arc<Mutex<HashMap<PathBuf, Gate>>>,
     rendered: mpsc::Receiver<PathBuf>,
     completed: mpsc::Receiver<(PathBuf, ServiceCompletion)>,
     windows: mpsc::Receiver<(PathBuf, Window)>,
@@ -60,26 +62,47 @@ impl Service {
         let jobs = Arc::clone(&scheduler);
         let hooks = Arc::new(Mutex::new(HashMap::<PathBuf, Hooks>::new()));
         let worker_hooks = Arc::clone(&hooks);
+        let after_delivery = Arc::new(Mutex::new(HashMap::<PathBuf, Gate>::new()));
+        let delivery_gates = Arc::clone(&after_delivery);
         let stop = root.join("stop");
         let (start, rendered) = mpsc::channel();
         let (done, completed) = mpsc::channel();
         let (window, windows) = mpsc::channel();
         let worker = thread::spawn(move || {
+            let send = |cache: PathBuf, result: ServiceCompletion| {
+                if result.subscribers.is_empty() && result.outcome != ServiceJobOutcome::Cancelled {
+                    return;
+                }
+                let gate = delivery_gates.lock().unwrap().remove(&cache);
+                let _ = done.send((cache, result));
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+            };
             loop {
-                let job = jobs.next();
+                let job = match jobs.next_task() {
+                    ServiceTask::Process(job) => job,
+                    ServiceTask::Notify(job, result) => {
+                        send(job.cache, result);
+                        continue;
+                    }
+                };
                 if job.cache == stop {
                     return;
+                }
+                let mut hooks = worker_hooks
+                    .lock()
+                    .unwrap()
+                    .remove(&job.cache)
+                    .unwrap_or_default();
+                if let Some(gate) = hooks.before_job.take() {
+                    gate.wait();
                 }
                 let result = complete_job(
                     &jobs,
                     &job,
                     policy,
                     |backend, control| {
-                        let hooks = worker_hooks
-                            .lock()
-                            .unwrap()
-                            .remove(&job.cache)
-                            .unwrap_or_default();
                         if let Some(old) = hooks.removed_before_render {
                             assert!(
                                 fs::symlink_metadata(old)
@@ -109,13 +132,14 @@ impl Service {
                     },
                     || publish_manifest(&job, policy),
                 );
-                let _ = done.send((job.cache, result));
+                send(job.cache, result);
             }
         });
         Self {
             scheduler,
             root,
             hooks,
+            after_delivery,
             rendered,
             completed,
             windows,
@@ -166,6 +190,39 @@ impl Service {
         assert_eq!(self.rendered.recv_timeout(TIMEOUT).unwrap(), job.cache);
     }
 
+    fn pause_before_job(&self, job: &Job) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (point, entered, resume) = gate();
+        self.hooks
+            .lock()
+            .unwrap()
+            .entry(job.cache.clone())
+            .or_default()
+            .before_job = Some(point);
+        (entered, resume)
+    }
+
+    fn obstruct_cleanup(&self, job: &Job) -> (PathBuf, mpsc::Sender<()>) {
+        let (before_remove, at_remove, allow_remove) = gate();
+        self.hooks
+            .lock()
+            .unwrap()
+            .entry(job.cache.clone())
+            .or_default()
+            .before_remove = Some(before_remove);
+        let release = self.pause(job, true);
+        let old = self.temporary_outputs().pop().unwrap();
+        self.cancel(job, "12", 1);
+        drop(release);
+        self.cancelled(job);
+        at_remove.recv_timeout(TIMEOUT).unwrap();
+        // A nonempty directory produces a permanent deletion error on Windows.
+        fs::remove_file(&old).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("occupied"), b"x").unwrap();
+        self.discard_finished_windows(job);
+        (old, allow_remove)
+    }
+
     fn completion(&self, job: &Job) -> ServiceCompletion {
         let (cache, result) = self.completed.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(cache, job.cache);
@@ -178,9 +235,9 @@ impl Service {
         assert!(result.subscribers.is_empty() && result.delivery_numbers.is_empty());
     }
 
-    fn delivered(&self, job: &Job, sender: &str, number: u64, failed: bool) {
+    fn delivered(&self, job: &Job, sender: &str, number: u64, old_temporary: Option<&Path>) {
         let result = self.completion(job);
-        let (event, receipt) = if failed {
+        let (event, receipt) = if old_temporary.is_some() {
             assert!(
                 matches!(&result.outcome, ServiceJobOutcome::Failed(reason) if reason.contains("cannot remove")),
                 "{:?}",
@@ -200,6 +257,16 @@ impl Service {
             let body: serde_json::Value = serde_json::from_str(json)?;
             assert_eq!(body["cache"], serde_json::json!(job.cache));
             assert_eq!(body["session"], session());
+            if let Some(path) = old_temporary {
+                let error = body["error"]
+                    .as_str()
+                    .expect("DDS failed must include an error");
+                assert!(
+                    error.contains(path.to_str().unwrap()),
+                    "missing {} in {error}",
+                    path.display()
+                );
+            }
             notifications.push((
                 receiver.to_owned(),
                 event.to_owned(),
@@ -216,8 +283,11 @@ impl Service {
             receipt
         );
         let source = source_descriptor(&fs::metadata(&job.file).unwrap()).unwrap();
-        assert_eq!(job.cache.is_file(), !failed);
-        assert_eq!(manifest_path(&job.cache, &source).is_file(), !failed);
+        assert_eq!(job.cache.is_file(), old_temporary.is_none());
+        assert_eq!(
+            manifest_path(&job.cache, &source).is_file(),
+            old_temporary.is_none()
+        );
     }
 
     fn temporary_outputs(&self) -> Vec<PathBuf> {
@@ -287,7 +357,7 @@ native_test! {
         service.submit(&job, "34", 42);
         service.cancel(&job, "12", 1);
         drop(release);
-        service.delivered(&job, "34", 42, false);
+        service.delivered(&job, "34", 42, None);
         assert_eq!(request(&service.scheduler, &job, "12", 1, false), "cancelled");
         assert_quiet(&service.rendered);
         assert!(service.temporary_outputs().is_empty());
@@ -331,7 +401,7 @@ fn check_reselection(after_exit: bool) {
     );
     drop(reader);
     service.expect_render(&job);
-    service.delivered(&job, "12", 3, false);
+    service.delivered(&job, "12", 3, None);
     assert!(service.temporary_outputs().is_empty());
     assert_quiet(&service.rendered);
     assert!(matches!(
@@ -374,7 +444,7 @@ native_test! {
         assert_quiet(&service.windows);
         assert_eq!(service.temporary_outputs().len(), 1);
         drop(release);
-        service.delivered(&c, "12", 3, false);
+        service.delivered(&c, "12", 3, None);
         let mut remaining: Vec<_> = service.windows.try_iter().filter_map(|(key, event)| {
             assert_eq!(key, c.cache);
             match event { Window::Opened(i) => Some(i), Window::Exited(_) => None }
@@ -392,37 +462,24 @@ native_test! {
         let warm = service.job("cached.avif");
         service.submit(&warm, "56", 1);
         service.expect_render(&warm);
-        service.delivered(&warm, "56", 1, false);
+        service.delivered(&warm, "56", 1, None);
         service.discard_finished_windows(&warm);
         let a = service.job("a.avif");
         let b = service.job("b.avif");
-        let (before_remove, at_remove, allow_remove) = gate();
-        service.hooks.lock().unwrap().entry(a.cache.clone()).or_default().before_remove = Some(before_remove);
-        let release = service.pause(&a, true);
-        let old = service.temporary_outputs().pop().unwrap();
-        service.cancel(&a, "12", 1);
-        drop(release);
-        service.cancelled(&a);
-        at_remove.recv_timeout(TIMEOUT).unwrap();
-        // Windows cannot unlink a nonempty directory. Exercise a real
-        // non-sharing deletion error without changing the caller's ACLs.
-        fs::remove_file(&old).unwrap();
-        fs::create_dir(&old).unwrap();
-        fs::write(old.join("occupied"), b"x").unwrap();
-        service.discard_finished_windows(&a);
+        let (old, allow_remove) = service.obstruct_cleanup(&a);
         service.submit(&a, "12", 2);
         service.submit(&b, "34", 1);
         service.expect_render(&b);
         service.window(&b, Window::Opened(0));
         drop(allow_remove);
-        service.delivered(&b, "34", 1, true);
-        service.delivered(&a, "12", 2, true);
+        service.delivered(&b, "34", 1, Some(&old));
+        service.delivered(&a, "12", 2, Some(&old));
         service.window(&b, Window::Exited(0));
         service.submit(&a, "12", 3);
-        service.delivered(&a, "12", 3, true);
+        service.delivered(&a, "12", 3, Some(&old));
         let miss = service.job("miss.avif");
         service.submit(&miss, "34", 2);
-        service.delivered(&miss, "34", 2, true);
+        service.delivered(&miss, "34", 2, Some(&old));
         service.submit(&warm, "56", 2);
         assert_eq!(service.completion(&warm).outcome, ServiceJobOutcome::Reused);
         assert_eq!(request(&service.scheduler, &warm, "56", 2, false), "ready");
@@ -432,6 +489,106 @@ native_test! {
         fs::remove_dir(old).unwrap();
         service.submit(&a, "12", 4);
         service.expect_render(&a);
-        service.delivered(&a, "12", 4, false);
+        service.delivered(&a, "12", 4, None);
+    }
+}
+
+native_test! {
+    fn full_queue_evicts_an_unreserved_key_and_delivers_failed_to_the_fault_key_waiter() {
+        let service = Service::new(&["serve"]);
+        let a = service.job("fault.avif");
+        let (old, allow_remove) = service.obstruct_cleanup(&a);
+        service.submit(&a, "12", 2);
+        drop(allow_remove);
+        service.delivered(&a, "12", 2, Some(&old));
+
+        let active = service.job("active.avif");
+        let (entered, resume) = service.pause_before_job(&active);
+        service.submit(&active, "34", 1);
+        entered.recv_timeout(TIMEOUT).unwrap();
+        service.submit(&a, "12", 3); // Oldest queued key still owns its temporary file.
+        let others: Vec<_> = (0..9).map(|i| {
+            let job = service.job(&format!("queued-{i}.avif"));
+            let sender = (100 + i).to_string();
+            service.submit(&job, &sender, 1);
+            (job, sender)
+        }).collect();
+        let status = |job, sender: &str, number| request(&service.scheduler, job, sender, number, false);
+        let receipts: Vec<_> = others.iter().map(|(job, sender)| status(job, sender, 1)).collect();
+        assert!(old.is_dir());
+        assert_eq!(status(&active, "34", 1), "accepted");
+        let other_slots = receipts.iter().filter(|status| *status == "accepted").count();
+        assert_eq!(1 + 1 + other_slots, 10, "old temporary file, active job, and other accepted keys");
+        assert_eq!(status(&a, "12", 3), "accepted");
+        assert_eq!(receipts[0], "busy");
+        drop(resume);
+        service.delivered(&active, "34", 1, Some(&old));
+        for (job, sender) in others.iter().skip(1).rev() {
+            service.delivered(job, sender, 1, Some(&old));
+        }
+        service.delivered(&a, "12", 3, Some(&old));
+        assert_quiet(&service.rendered);
+    }
+}
+
+native_test! {
+    fn removing_the_old_path_between_failed_deliveries_only_allows_a_fresh_request_to_render() {
+        let service = Service::new(&["serve"]);
+        let a = service.job("old.avif");
+        let b = service.job("next.avif");
+        let (old, allow_remove) = service.obstruct_cleanup(&a);
+        let (pause, entered, resume) = gate();
+        service.after_delivery.lock().unwrap().insert(b.cache.clone(), pause);
+        service.submit(&a, "12", 2);
+        service.submit(&b, "34", 5);
+        service.expect_render(&b);
+        service.window(&b, Window::Opened(0));
+        drop(allow_remove);
+        service.delivered(&b, "34", 5, Some(&old));
+        entered.recv_timeout(TIMEOUT).unwrap();
+        fs::remove_dir_all(&old).unwrap();
+
+        let (fresh_started, allow_fresh) = service.pause_before_job(&a);
+        service.submit(&a, "56", 7);
+        assert_eq!(request(&service.scheduler, &a, "12", 2, false), "failed");
+        drop(resume);
+        service.delivered(&a, "12", 2, Some(&old));
+        fresh_started.recv_timeout(TIMEOUT).unwrap();
+        assert_quiet(&service.rendered);
+        drop(allow_fresh);
+        service.expect_render(&a);
+        service.delivered(&a, "56", 7, None);
+        service.cancel(&a, "12", 2);
+        assert_eq!(request(&service.scheduler, &a, "12", 2, false), "failed");
+        assert_quiet(&service.rendered);
+    }
+}
+
+native_test! {
+    fn recovery_keeps_the_active_and_queued_requests_admitted_during_the_fault_failed() {
+        let service = Service::new(&["serve"]);
+        let a = service.job("fault.avif");
+        let b = service.job("active.avif");
+        let (old, allow_remove) = service.obstruct_cleanup(&a);
+        service.submit(&a, "12", 2);
+        drop(allow_remove);
+        service.delivered(&a, "12", 2, Some(&old));
+
+        let (entered, resume) = service.pause_before_job(&b);
+        service.submit(&b, "34", 11);
+        entered.recv_timeout(TIMEOUT).unwrap();
+        service.submit(&a, "12", 3);
+        fs::remove_dir_all(&old).unwrap();
+        let (fresh_started, allow_fresh) = service.pause_before_job(&b);
+        service.submit(&b, "56", 23);
+        drop(resume);
+        service.delivered(&b, "34", 11, Some(&old));
+        service.delivered(&a, "12", 3, Some(&old));
+        fresh_started.recv_timeout(TIMEOUT).unwrap();
+        assert_quiet(&service.rendered);
+        drop(allow_fresh);
+        service.expect_render(&b);
+        service.delivered(&b, "56", 23, None);
+        assert_eq!(request(&service.scheduler, &b, "34", 11, false), "failed");
     }
 }

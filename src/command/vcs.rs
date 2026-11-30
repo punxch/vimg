@@ -519,6 +519,21 @@ impl TempOutputCleanup<'_> {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    fn transfer_to(
+        &mut self,
+        run: &super::native_drain::NativeRun,
+        encoder: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+    ) {
+        self.disarm();
+        run.retain(super::native_drain::NativeTail {
+            encoder,
+            temporary: std::mem::take(&mut self.path),
+            #[cfg(test)]
+            before_remove: super::native_drain::testing::BEFORE_REMOVE.take(),
+        });
+    }
 }
 
 impl Drop for TempOutputCleanup<'_> {
@@ -533,12 +548,7 @@ impl Drop for TempOutputCleanup<'_> {
             && owner.is_cancelled()
             && let Some(run) = &owner.native
         {
-            run.retain(super::native_drain::NativeTail {
-                encoder: None,
-                temporary: std::mem::take(&mut self.path),
-                #[cfg(test)]
-                before_remove: super::native_drain::testing::BEFORE_REMOVE.take(),
-            });
+            self.transfer_to(run, None);
             return;
         }
         let _ = fs::remove_file(&self.path);
@@ -986,13 +996,7 @@ fn run_vcs_attempt<'run>(
             .map_err(command::CaptureAttemptError::fatal)?
         {
             drop(encoder);
-            temp_output.disarm();
-            run.retain(super::native_drain::NativeTail {
-                encoder: Some(thread),
-                temporary: std::mem::take(&mut temp_output.path),
-                #[cfg(test)]
-                before_remove: super::native_drain::testing::BEFORE_REMOVE.take(),
-            });
+            temp_output.transfer_to(run, Some(thread));
             return Err(command::CaptureAttemptError::fatal(anyhow::anyhow!(
                 "preview cancelled"
             )));
