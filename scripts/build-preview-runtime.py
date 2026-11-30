@@ -1,4 +1,4 @@
-"""Build a minimal FFmpeg 8.1.2 avfilter and package a native Windows vimg runtime.
+"""Build a minimal FFmpeg 8.1.2 avfilter and package a native Windows gridthumb runtime.
 
 Only avfilter is replaced; all other supplied runtime DLLs are copied unchanged.
 Requires Git Bash, MinGW GCC/make and NASM. Builds/caches stay in --build-root;
@@ -168,15 +168,15 @@ def main():
     for source in args.runtime_dir.glob("*.dll"):
         shutil.copy2(source, args.output_dir / source.name)
     shutil.copy2(library, args.output_dir / "avfilter-11.dll")
-    shutil.copy2(args.exe, args.output_dir / "vimg.exe")
+    shutil.copy2(args.exe, args.output_dir / "gridthumb.exe")
     actual = inspect(args.output_dir)
     if set(actual["avfilter-11.dll"]["filters"]) != FILTERS:
         raise RuntimeError("Minimal avfilter has an unexpected filter set")
     for filename in LIBRARIES:
         if filename != "avfilter-11.dll" and actual[filename] != original[filename]:
             raise RuntimeError(f"Unexpected core-library change: {filename}")
-    output = subprocess.check_output([str(args.output_dir / "vimg.exe"), "--version"], text=True).strip()
-    manifest = {"vimg_version": output, "ffmpeg_source": SOURCE_URL, "ffmpeg_source_sha256": SOURCE_SHA256,
+    output = subprocess.check_output([str(args.output_dir / "gridthumb.exe"), "--version"], text=True).strip()
+    manifest = {"gridthumb_version": output, "ffmpeg_source": SOURCE_URL, "ffmpeg_source_sha256": SOURCE_SHA256,
                 "build_inputs": inputs, "runtime": actual,
                 "files": {p.name: {"sha256": digest(p), "bytes": p.stat().st_size}
                           for p in args.output_dir.iterdir() if p.suffix in (".exe", ".dll")}}

@@ -1,7 +1,7 @@
 """Exercise Windows benchmark retries with real previews and injected CPU counters.
 
 These runs test measurement bookkeeping, not performance. Requires a native
-vimg executable and ffmpeg on PATH. Artifacts are kept in a new output directory.
+gridthumb executable and ffmpeg on PATH. Artifacts are kept in a new output directory.
 """
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vimg", type=Path, required=True)
+    parser.add_argument("--gridthumb", type=Path, required=True)
     parser.add_argument("--video", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
@@ -37,8 +37,8 @@ def main():
 
     for name, max_blocks, succeeds in [("repeat-block", 3, True), ("retry-limit", 2, False)]:
         output = args.output_dir / name
-        command = ["bench-static-preview.py", "--baseline", str(args.vimg.resolve()),
-                   "--candidate", str(args.vimg.resolve()), "--video", str(args.video.resolve()),
+        command = ["bench-static-preview.py", "--baseline", str(args.gridthumb.resolve()),
+                   "--candidate", str(args.gridthumb.resolve()), "--video", str(args.video.resolve()),
                    "--output-dir", str(output), "--runs", "4", "--max-system-cpu", "12",
                    "--max-blocks", str(max_blocks), "--timings"]
         log = io.StringIO()

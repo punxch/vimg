@@ -19,6 +19,6 @@
 
 Extended the repeatable corpus generator with nine valid hardware-boundary fixtures and two invalid-media fixtures. The declarations record codec, pixel format, color metadata, rotation/SAR/interlacing where applicable, and the expected VideoToolbox outcome (`supported`, `backend-fallback`, or `failure`).
 
-Every valid fixture is processed by `vimg authority record`; validation requires 270 selected source PTS, a complete animation structural record, and 30 pre-encoder plus 30 decoded visual references. Corrupt and truncated inputs must leave a non-empty failure log without publishing an AVIF or authority manifest. The script uses a dedicated `mktemp` directory and removes it on exit.
+Every valid fixture is processed by `gridthumb authority record`; validation requires 270 selected source PTS, a complete animation structural record, and 30 pre-encoder plus 30 decoded visual references. Corrupt and truncated inputs must leave a non-empty failure log without publishing an AVIF or authority manifest. The script uses a dedicated `mktemp` directory and removes it on exit.
 
 Verification: the final corpus run generated and validated all nine authority records, preserved the existing 11-case 270/270 frame-selection corpus, rejected both damaged fixtures as required, and removed its generated temporary directory. Full tests, shell syntax and ShellCheck, Clippy with warnings denied, release build, and Standards/Spec reviews pass.

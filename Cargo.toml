@@ -1,10 +1,10 @@
 [package]
-name = "vimg"
+name = "gridthumb"
 version = "0.2.0"
 authors = ["Alex Butler <alexheretic@gmail.com>"]
 edition = "2024"
 description = "CLI for video images. Generates animated video contact sheets fast."
-repository = "https://github.com/alexheretic/vimg"
+repository = "https://github.com/punxch/vimg"
 keywords = ["vcs"]
 license = "MIT"
 readme = "README.md"

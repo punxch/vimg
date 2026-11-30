@@ -2,7 +2,7 @@
 
 ## Problem Statement
 
-Vimg produces the required animated contact sheet quickly for one warmed video, but its current local preview service has no effective Service capacity control. Every connection can execute a Capture job immediately, duplicate requests repeat the same work, and a static preview waits synchronously for the animation. The VCS path also materializes all extracted and joined frames before encoding, inflating peak memory.
+Gridthumb produces the required animated contact sheet quickly for one warmed video, but its current local preview service has no effective Service capacity control. Every connection can execute a Capture job immediately, duplicate requests repeat the same work, and a static preview waits synchronously for the animation. The VCS path also materializes all extracted and joined frames before encoding, inflating peak memory.
 
 The current cache only checks that an AVIF file exists and is non-empty. It does not verify the source video identity and, when the temporary and cache directories are on different filesystems, can expose a partially copied AVIF. These behaviours can produce stale previews, wasted work, poor responsiveness during rapid browsing, and unbounded CPU or memory use.
 

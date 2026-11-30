@@ -1,6 +1,6 @@
 """Validate static previews and record differences from gridthumb's FFmpeg command.
 
-Example: python scripts/test-static-preview.py --vimg target/release/vimg.exe \
+Example: python scripts/test-static-preview.py --gridthumb target/release/gridthumb.exe \
     --output-dir .scratch/static-check sample/input.mkv
 Requires the native build's libav libraries on PATH. Keeps images and JSON for review.
 """
@@ -46,7 +46,7 @@ def image_hashes(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vimg", default="vimg")
+    parser.add_argument("--gridthumb", default="gridthumb")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--max-width", default=600, type=int)
     parser.add_argument("--max-height", default=900, type=int)
@@ -67,7 +67,7 @@ def main():
             baseline = args.output_dir / f"{index}-{skip}-baseline.jpg"
             candidate = args.output_dir / f"{index}-{skip}-candidate.jpg"
             original_run = subprocess.run(ffmpeg_args(video, baseline, expected, skip, args.max_width, args.max_height, args.quality), capture_output=True)
-            command = [args.vimg, "preview", "--output", str(candidate), "--skip", str(skip),
+            command = [args.gridthumb, "preview", "--output", str(candidate), "--skip", str(skip),
                        "--max-width", str(args.max_width), "--max-height", str(args.max_height),
                        "--quality", str(args.quality), "--", str(video)]
             if args.timings:

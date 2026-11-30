@@ -16,7 +16,7 @@
 
 ## Answer
 
-Implemented `vimg authority record` and `vimg authority verify`.
+Implemented `gridthumb authority record` and `gridthumb authority verify`.
 
 The record command is restricted to the fixed Preview profile. It uses FFmpeg
 pre-encoder statistics to preserve each selected frame's integer input PTS and

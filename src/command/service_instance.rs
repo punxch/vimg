@@ -28,7 +28,8 @@ mod tests {
 
     #[test]
     fn excludes_duplicates_and_releases_on_drop() {
-        let path = std::env::temp_dir().join(format!("vimg-lock-test-{}.lock", fastrand::u64(..)));
+        let path =
+            std::env::temp_dir().join(format!("gridthumb-lock-test-{}.lock", fastrand::u64(..)));
         let first = lock(&path).unwrap().unwrap();
         assert!(lock(&path).unwrap().is_none());
         drop(first);

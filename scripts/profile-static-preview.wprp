@@ -13,11 +13,11 @@
       </Keywords>
       <Stacks><Stack Value="SampledProfile"/></Stacks>
     </SystemProvider>
-    <Profile Id="VimgPreviewCpu.Verbose.Memory" Name="VimgPreviewCpu"
+    <Profile Id="GridthumbPreviewCpu.Verbose.Memory" Name="GridthumbPreviewCpu"
              Description="Static preview sampled CPU stacks" LoggingMode="Memory" DetailLevel="Verbose">
       <Collectors><SystemCollectorId Value="PreviewCpuCollector"><SystemProviderId Value="PreviewCpuProvider"/></SystemCollectorId></Collectors>
     </Profile>
-    <Profile Id="VimgPreviewCpu.Verbose.File" Name="VimgPreviewCpu"
+    <Profile Id="GridthumbPreviewCpu.Verbose.File" Name="GridthumbPreviewCpu"
              Description="Static preview sampled CPU stacks" LoggingMode="File" DetailLevel="Verbose">
       <Collectors><SystemCollectorId Value="PreviewCpuCollector"><SystemProviderId Value="PreviewCpuProvider"/></SystemCollectorId></Collectors>
     </Profile>

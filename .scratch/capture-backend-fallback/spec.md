@@ -4,11 +4,11 @@ Status: ready-for-agent
 
 ## Problem Statement
 
-Vimg's current production VCS path starts one FFmpeg subprocess per sampling point. On the representative Preview profile it averages about 1.2 seconds and consumes roughly nine seconds of user CPU time. A validated in-process software libav prototype with Nonref preroll enters one second, while a VideoToolbox Nonref prototype reduces the same workload to about 0.74 seconds and roughly one second of user CPU.
+Gridthumb's current production VCS path starts one FFmpeg subprocess per sampling point. On the representative Preview profile it averages about 1.2 seconds and consumes roughly nine seconds of user CPU time. A validated in-process software libav prototype with Nonref preroll enters one second, while a VideoToolbox Nonref prototype reduces the same workload to about 0.74 seconds and roughly one second of user CPU.
 
 The prototypes cannot yet replace production safely. Their explicit source-frame selection does not match the current FFmpeg CFR behavior, hardware support is platform and codec dependent, in-process libav changes build requirements, and a late backend failure may occur after frames have already entered the AVIF encoder. Without a deliberate Capture backend model, fallback could mix frames from different decoders, leak workers or temporary output, publish an incomplete cache, silently change user-visible frame selection, or make diagnostics claim that one backend ran when another was actually used.
 
-Vimg needs a bounded, observable Capture backend fallback mechanism that preserves the current Preview profile and Frame selection contract while using VideoToolbox and software libav where they are proven safe.
+Gridthumb needs a bounded, observable Capture backend fallback mechanism that preserves the current Preview profile and Frame selection contract while using VideoToolbox and software libav where they are proven safe.
 
 ## Solution
 
@@ -16,7 +16,7 @@ Introduce one deep Capture backend module that owns backend eligibility, prefere
 
 The automatic preference order is VideoToolbox with a fixed 0.5-second Nonref preroll, software libav with the same Nonref strategy, then the existing FFmpeg subprocess. VideoToolbox is available only on macOS; software libav is cross-platform when the optional in-process decoding build capability is enabled. The first accelerated scope is the fixed Preview profile on H.264 and HEVC media without a custom video filter.
 
-Every Capture attempt uses exactly one Capture backend. If that backend is unavailable or its attempt fails, Vimg completely stops and joins its workers, terminates the attempt encoder, removes unpublished temporary output, and restarts from animation frame zero with the next backend. Shared input, encoding, publication, disk, and cancellation failures terminate the Capture job instead of trying another decoder.
+Every Capture attempt uses exactly one Capture backend. If that backend is unavailable or its attempt fails, Gridthumb completely stops and joins its workers, terminates the attempt encoder, removes unpublished temporary output, and restarts from animation frame zero with the next backend. Shared input, encoding, publication, disk, and cancellation failures terminate the Capture job instead of trying another decoder.
 
 The current production FFmpeg CFR behavior remains authoritative. All backends must produce the same source presentation timestamps, ordering, dimensions, and labels. Visual differences caused by legitimate decoder rounding must remain within a per-frame SSIM threshold of 0.999. Production performs low-cost structural validation; exact timestamp and visual equivalence are enforced through corpus and CI testing rather than shadow-running FFmpeg.
 
@@ -105,7 +105,7 @@ The new backends initially remain opt-in. After correctness, resource, cross-med
 - `AttemptFailed` means an adapter started but failed during backend-owned setup, seek, decode, hardware transfer, frame validation, or completion and allows `auto` to restart with the next candidate.
 - `Fatal` means the shared input preflight, encoder, disk, publication, or cancellation failed and terminates the Capture job.
 - Every Capture attempt owns all adapter workers or child processes, bounded channels, cancellation state, encoder process, and one unique unpublished temporary output.
-- Before fallback, Vimg signals cooperative cancellation, terminates owned child processes, joins every worker, closes the encoder, removes temporary output, and confirms the previous attempt no longer owns resources.
+- Before fallback, Gridthumb signals cooperative cancellation, terminates owned child processes, joins every worker, closes the encoder, removes temporary output, and confirms the previous attempt no longer owns resources.
 - The next adapter always starts at animation frame zero and receives the same Capture plan.
 - Production structural validation requires exactly 270 indexed images, no missing or duplicate index pairs, ordered in-window PTS, correct dimensions and RGB layout, and successful completion of all workers.
 - Production does not shadow-run FFmpeg or decode every output for visual comparison.

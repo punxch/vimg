@@ -11,10 +11,10 @@ set -euo pipefail
 
 input=${1:-./sample/input.mkv}
 temporary_root=${TMPDIR:-/tmp}
-corpus_dir=$(mktemp -d "$temporary_root/vimg-frame-selection-corpus.XXXXXX")
+corpus_dir=$(mktemp -d "$temporary_root/gridthumb-frame-selection-corpus.XXXXXX")
 
 case "$(basename "$corpus_dir")" in
-  vimg-frame-selection-corpus.*) ;;
+  gridthumb-frame-selection-corpus.*) ;;
   *)
     printf 'Unexpected temporary directory: %s\n' "$corpus_dir" >&2
     exit 1
@@ -22,7 +22,7 @@ case "$(basename "$corpus_dir")" in
 esac
 
 cleanup() {
-  if [[ -d "$corpus_dir" ]] && [[ "$(basename "$corpus_dir")" == vimg-frame-selection-corpus.* ]]; then
+  if [[ -d "$corpus_dir" ]] && [[ "$(basename "$corpus_dir")" == gridthumb-frame-selection-corpus.* ]]; then
     rm -r -- "$corpus_dir"
   fi
 }

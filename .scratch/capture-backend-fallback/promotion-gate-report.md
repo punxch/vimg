@@ -6,13 +6,13 @@
 **FFmpeg:** 8.1.2
 **Binary:** `cargo build --release --features in-process-decode`
 **Fixture:** `./sample/input.mkv`
-**Profile:** `vimg vcs -c3 -H160 -n9 --capture-backend <backend>`
+**Profile:** `gridthumb vcs -c3 -H160 -n9 --capture-backend <backend>`
 **Methodology:** 3 warmups, then 30 rotated/interleaved warm triples
 
 ## VideoToolbox fix (2026-07-31)
 
-The prior report recorded a VideoToolbox failure below Vimg (hardware session
-init failing). Two code defects in Vimg's own in-process path were the actual
+The prior report recorded a VideoToolbox failure below Gridthumb (hardware session
+init failing). Two code defects in Gridthumb's own in-process path were the actual
 cause:
 
 1. **Custom `get_format` override blocked hwaccel init.** Setting
@@ -77,11 +77,11 @@ path meets the budget.
 
 ```bash
 cargo build --release --features in-process-decode
-./target/release/vimg vcs -c3 -H160 -n9 \
+./target/release/gridthumb vcs -c3 -H160 -n9 \
   --capture-backend videotoolbox ./sample/input.mkv --output vt.avif
-./target/release/vimg vcs -c3 -H160 -n9 \
+./target/release/gridthumb vcs -c3 -H160 -n9 \
   --capture-backend libav ./sample/input.mkv --output libav.avif
-./target/release/vimg vcs -c3 -H160 -n9 \
+./target/release/gridthumb vcs -c3 -H160 -n9 \
   --capture-backend ffmpeg ./sample/input.mkv --output ffmpeg.avif
 shasum -a 256 vt.avif libav.avif ffmpeg.avif
 ```

@@ -1,14 +1,14 @@
 # Windows 固定 Preview profile 的进一步运行时优化调研
 
 日期：2026-08-01  
-范围：`vimg vcs -c3 -H160 -n9 sample/input.mkv --output output.avif`，Windows、i9-12900K、RTX 3090  
+范围：`gridthumb vcs -c3 -H160 -n9 sample/input.mkv --output output.avif`，Windows、i9-12900K、RTX 3090\
 目标：在不放宽 3×3、160 px、30 帧、CRF 30 等 Preview profile 契约的前提下，寻找 libav 方案的后续优化点。
 
 ## 结论摘要
 
 下一轮最值得先做的不是重试已经失败的“整 worker 门控”或命令行 CUDA/DXVA2，而是组合验证：
 
-1. **将 SVT-AV1 `lp` 从自动值 6 显式降到 4，并独立测试只给关键慢窗口使用 decoder threads=3。** 本机编码端 pilot 中 `lp=4` 比自动 `lp=6` 快约 25%，同时 Picture Parallel Coding Structures（PPCS）从 305 降到 107。`lp4` 本身是当前最高优先级的低风险实验；但编码器在子进程中，它不能降低报告中 vimg 自身的 DT3 内存，应以“少数慢窗口 DT3、其余 DT2”另行探索解码收益/内存平衡。
+1. **将 SVT-AV1 `lp` 从自动值 6 显式降到 4，并独立测试只给关键慢窗口使用 decoder threads=3。** 本机编码端 pilot 中 `lp=4` 比自动 `lp=6` 快约 25%，同时 Picture Parallel Coding Structures（PPCS）从 305 降到 107。`lp4` 本身是当前最高优先级的低风险实验；但编码器在子进程中，它不能降低报告中 gridthumb 自身的 DT3 内存，应以“少数慢窗口 DT3、其余 DT2”另行探索解码收益/内存平衡。
 2. **只在权威帧真正被选中后再缩放。** 代表性调度 fixture 中，当前窗口会缩放 394 个源帧，但最终只有 268 个不同源帧被采用，理论上可少做 126 次、约 32% 的缩放；这是低风险、保持选帧语义的 CPU 优化。
 3. **消除 `recv()` 的忙轮询。** 提交 `32888cb` 为整 worker 门控引入 `try_recv + yield_now` 是为了避免门控死锁；若不再保留整 worker 门控，可恢复阻塞式轮询。若以后仍需门控，应使用 ready queue/条件变量通知，而不是全 channel 自旋扫描。
 4. **中期收益上限最高的是共享设备上下文的进程内硬件管线。** 新的单窗口探针显示，即使先在 GPU 缩小再回传，CUDA/D3D11/QSV CLI 仍都慢于 CPU，已经排除“只调 FFmpeg CLI 滤镜”的速赢。若继续硬件方向，只值得测试 9 decoder 共享最少 device/context、按需映射选中小 surface 的进程内架构。
@@ -34,7 +34,7 @@
 | 优先级 | 方案 | 可能收益/上限 | 风险与工作量 | 建议 |
 |---|---|---:|---|---|
 | P0 | SVT `lp=4` | 编码 pilot：0.59→0.44 s | 参数小改；需测 child 和进程树 RSS | 立即做端到端 ABBA |
-| P0 | 仅关键慢窗口 DT3，其余 DT2 | 历史全 DT3 解码收益约 0.22 s，选择性方案会更小 | 需按窗口 profile；严格测 vimg RSS | 与 lp4 正交测试，不直接启用全 DT3 |
+| P0 | 仅关键慢窗口 DT3，其余 DT2 | 历史全 DT3 解码收益约 0.22 s，选择性方案会更小 | 需按窗口 profile；严格测 gridthumb RSS | 与 lp4 正交测试，不直接启用全 DT3 |
 | P0 | 选中后再缩放 | fixture 中缩放调用最多减少 32% | 中低；必须保持 CFR/上一帧选择语义 | 做计数器，再实现 lazy scale |
 | P0 | 阻塞轮询或 ready queue | 已知忙轮询约占总耗时 1.4% | 低；取决于是否保留门控 | 无门控用阻塞 RR，有门控用通知队列 |
 | P1 | 进程内编码/封装 | 非解码段 0.4–0.5 s 中的一部分，预计 <0.2 s | 中；需复刻 AVIF 动画封装 | 在 P0 后做原型 |
@@ -68,16 +68,16 @@
 | `lp=5` | 0.52 s | 0.49–0.55 s | 78,780 B |
 | `lp=4` | **0.44 s** | 0.41–0.48 s | 78,780 B |
 
-三个输出 SHA-256 相同。这是有价值的本机证据：对于 30 帧、852×480 的短序列，自动 level 6 存在过度并行开销；但输入来自已有 AVIF 解码帧、计时包含共同解码成本，不替代真实 vimg 端到端验证。
+三个输出 SHA-256 相同。这是有价值的本机证据：对于 30 帧、852×480 的短序列，自动 level 6 存在过度并行开销；但输入来自已有 AVIF 解码帧、计时包含共同解码成本，不替代真实 gridthumb 端到端验证。
 
-历史端到端数据中 libav DT2 约 1.96 s、vimg peak RSS 443.3 MiB；全 DT3 约 1.74 s、vimg peak RSS 514.6 MiB。编码器运行在 FFmpeg 子进程，因此降低 SVT PPCS **不能**降低这项 vimg 自身内存，也不能让全 DT3 自动满足 512 MiB。最小实验应把编码和解码两个变量分开比较：
+历史端到端数据中 libav DT2 约 1.96 s、gridthumb peak RSS 443.3 MiB；全 DT3 约 1.74 s、gridthumb peak RSS 514.6 MiB。编码器运行在 FFmpeg 子进程，因此降低 SVT PPCS **不能**降低这项 gridthumb 自身内存，也不能让全 DT3 自动满足 512 MiB。最小实验应把编码和解码两个变量分开比较：
 
 - DT2 + 自动 lp（控制组）；
 - DT2 + lp4；
 - DT3 + 自动 lp；
 - DT3 + lp4。
 
-全 DT3 两组用于量化正交效应，不代表可以推广。更现实的解码实验是从 profile 中找出关键慢窗口，仅这些窗口用 DT3，其余维持 DT2，从而只增加部分 decoder pool。必须同时记录 vimg peak RSS、FFmpeg child peak RSS 和 process-tree P95 RSS。ADR 的 512 MiB 是 active-job 预算，而既有报告只记录了 vimg 自身；推广前应先补齐进程树统计。若未来把编码器移入进程内，SVT 和 decoder 才会在同一进程预算内统一调度。
+全 DT3 两组用于量化正交效应，不代表可以推广。更现实的解码实验是从 profile 中找出关键慢窗口，仅这些窗口用 DT3，其余维持 DT2，从而只增加部分 decoder pool。必须同时记录 gridthumb peak RSS、FFmpeg child peak RSS 和 process-tree P95 RSS。ADR 的 512 MiB 是 active-job 预算，而既有报告只记录了 gridthumb 自身；推广前应先补齐进程树统计。若未来把编码器移入进程内，SVT 和 decoder 才会在同一进程预算内统一调度。
 
 ### `lookahead` 和 low-delay 不应抢跑
 
@@ -210,8 +210,8 @@ Windows 可通过 [`SYSTEM_CPU_SET_INFORMATION`](https://learn.microsoft.com/en-
 ## 建议实验顺序与验收门槛
 
 1. **重建稳定基线。** 干净系统、固定电源/温度，warm ABBA 每配置至少 6–10 次；另记一组 cold 数据。
-2. **编码参数实验。** 先对 DT2 比较 SVT auto/lp4；再用全 DT3 两格量化正交效应，但不因 lp4 自动放宽 vimg 512 MiB 门槛。
-3. **选择性 DT3。** 依据每窗口 profile，只给关键慢窗口 DT3，与全 DT2 比较收益和 vimg RSS。
+2. **编码参数实验。** 先对 DT2 比较 SVT auto/lp4；再用全 DT3 两格量化正交效应，但不因 lp4 自动放宽 gridthumb 512 MiB 门槛。
+3. **选择性 DT3。** 依据每窗口 profile，只给关键慢窗口 DT3，与全 DT2 比较收益和 gridthumb RSS。
 4. **接收策略。** 当前直接比较 busy poll 与阻塞 round-robin；只有未来重新加 gate 才做 ready queue。
 5. **lazy scale。** 先加计数和 phase timing，再实现只缩放被选源帧；随后独立评估 direct swscale。
 6. **进程内编码原型。** 只接固定 raw-grid fixture，隔离编码收益。
@@ -220,7 +220,7 @@ Windows 可通过 [`SYSTEM_CPU_SET_INFORMATION`](https://learn.microsoft.com/en-
 每轮至少记录：
 
 - `total`、`first_grid`、decode max worker、receive wait、scale、join、encoder init/write/tail；
-- vimg peak RSS、FFmpeg child peak RSS、process-tree P95 RSS；
+- gridthumb peak RSS、FFmpeg child peak RSS、process-tree P95 RSS；
 - CPU total、GPU video decode/compute、PCIe copy（硬件原型）；
 - 270 个 source PTS authority、30 个输出帧、尺寸、fps、duration；
 - 进入编码器前的 30 张 raw RGB grid hash。

@@ -1312,7 +1312,7 @@ n:2 Y:0.995000 U:0.996000 V:0.997000 All:0.995100 (23.01)\n";
     }
 
     fn temporary_test_dir(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("vimg-{label}-{}", fastrand::u64(..)));
+        let path = std::env::temp_dir().join(format!("gridthumb-{label}-{}", fastrand::u64(..)));
         fs::create_dir(&path).unwrap();
         path
     }

@@ -20,7 +20,7 @@
         <Stack Value="HardFault"/><Stack Value="ProcessCreate"/><Stack Value="ThreadCreate"/>
       </Stacks>
     </SystemProvider>
-    <Profile Id="VimgStartup.Verbose.File" Name="VimgStartup"
+    <Profile Id="GridthumbStartup.Verbose.File" Name="GridthumbStartup"
              Description="Preview CPU, scheduling, image loading and disk attribution"
              LoggingMode="File" DetailLevel="Verbose">
       <Collectors><SystemCollectorId Value="StartupCollector"><SystemProviderId Value="StartupProvider"/></SystemCollectorId></Collectors>

@@ -1,6 +1,6 @@
-"""Build a private FFmpeg 8.1.2 runtime for vimg-preview on Windows x64.
+"""Build a private FFmpeg 8.1.2 runtime for gridthumb-preview on Windows x64.
 
-This package is only for the static helper, never for vimg/VCS. Outputs must be
+This package is only for the static helper, never for gridthumb/VCS. Outputs must be
 new directories; neither global installations nor the full runtime are changed.
 """
 import argparse
@@ -128,7 +128,7 @@ def main():
                  args.output_dir / "COPYING.winpthreads")
     shutil.copy2(args.build_root / f"ffmpeg-{runtime.VERSION}/COPYING.LGPLv2.1",
                  args.output_dir / "COPYING.LGPLv2.1")
-    shutil.copy2(args.exe, args.output_dir / "vimg-preview.exe")
+    shutil.copy2(args.exe, args.output_dir / "gridthumb-preview.exe")
     actual = json.loads(subprocess.check_output([sys.executable, "-B", "-X", "utf8", __file__,
                                                 "--inspect", str(args.output_dir)], text=True))
     if set(actual["avfilter-11.dll"]["filters"]) != runtime.FILTERS:
@@ -136,11 +136,11 @@ def main():
     if actual["components"] != dict(decoders=["h264", "hevc", "mjpeg"], encoders=["mjpeg"],
                                      demuxers=["matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2"]):
         raise RuntimeError("Unexpected static preview codec/container set")
-    version = subprocess.check_output([str(args.output_dir / "vimg-preview.exe"), "--version"], text=True).strip()
-    if not version.startswith("vimg-preview "):
-        raise ValueError("Use the vimg-preview helper, not the full vimg executable")
+    version = subprocess.check_output([str(args.output_dir / "gridthumb-preview.exe"), "--version"], text=True).strip()
+    if not version.startswith("gridthumb-preview "):
+        raise ValueError("Use the gridthumb-preview helper, not the full gridthumb executable")
     inputs = dict(inputs, mingw_runtime_sha256=runtime.digest(args.output_dir / "libwinpthread-1.dll"))
-    manifest = {"helper_version": version, "scope": "static-preview-only; never load with vimg/VCS",
+    manifest = {"helper_version": version, "scope": "static-preview-only; never load with gridthumb/VCS",
                 "ffmpeg_source": runtime.SOURCE_URL, "build_inputs": inputs, "runtime": actual,
                 "files": {p.name: {"sha256": runtime.digest(p), "bytes": p.stat().st_size}
                           for p in args.output_dir.iterdir() if p.suffix in (".exe", ".dll")}}

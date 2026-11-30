@@ -1,7 +1,7 @@
-# Windows 性能优化记录（vimg vcs Preview profile）
+# Windows 性能优化记录（gridthumb vcs Preview profile）
 
 > 归档于 2026-07-31。所有测试使用固定 Preview profile：
-> `vimg vcs -c3 -H160 -n9 <input> --output output.avif`
+> `gridthumb vcs -c3 -H160 -n9 <input> --output output.avif`
 
 ## 测试环境
 
@@ -19,13 +19,13 @@
 
 ```powershell
 # ffmpeg 后端（默认）
-.\target\release\vimg.exe vcs -c3 -H160 -n9 .\sample\input.mkv --output output.avif
+.\target\release\gridthumb.exe vcs -c3 -H160 -n9 .\sample\input.mkv --output output.avif
 
 # libav 进程内后端（需 in-process-decode feature + FFmpeg 8.1 dev 库 + PATH 含 bin）
-.\target\release\vimg.exe vcs -c3 -H160 -n9 --capture-backend libav .\sample\input.mkv --output output.avif
+.\target\release\gridthumb.exe vcs -c3 -H160 -n9 --capture-backend libav .\sample\input.mkv --output output.avif
 
 # profile 分解
-.\target\release\vimg.exe vcs -c3 -H160 -n9 --capture-backend libav --profile .\sample\input.mkv --output output.avif
+.\target\release\gridthumb.exe vcs -c3 -H160 -n9 --capture-backend libav --profile .\sample\input.mkv --output output.avif
 ```
 
 ## 优化时间线（wall 耗时，热运行）
@@ -86,7 +86,7 @@ RSS 超 512MB 预算未采纳。
 
 ## 权衡：门控 vs 无门控（ADR-0001 512MB 预算）
 
-| 配置 | profile total | vimg 峰值 RSS | 预算 |
+| 配置 | profile total | gridthumb 峰值 RSS | 预算 |
 |---|---:|---:|---|
 | 整 worker 门控（-T4） | 1.88s | ~286 MB | ✅ 内 |
 | 无门控 + DT=3 | **1.74s** | ~514 MB | ⚠️ 超 ~2MB |

@@ -57,22 +57,22 @@ reset()
 original.preview_written = false
 assert(plugin:preload(job) and #calls == 2 and calls[2].name == "ffmpeg" and probes == 1,
     "per-file fallback must reuse metadata without another probe")
-assert(state.vimg_preview_available ~= false)
+assert(state.gridthumb_preview_available ~= false)
 image = false
 original.preview_written = true
-assert(plugin:preload(job) and #calls == 3 and calls[3].name == "vimg")
+assert(plugin:preload(job) and #calls == 3 and calls[3].name == "gridthumb")
 
 for _, mode in ipairs({"missing", "old", "standard"}) do
     reset()
     if mode == "missing" then output = nil
     elseif mode == "old" then output.status = {success=false,code=2}
     else meta = {native_preview=false,native_probe=false} end
-    assert(plugin:preload(job) and state.vimg_preview_available == false)
+    assert(plugin:preload(job) and state.gridthumb_preview_available == false)
     local count = #calls
     image = false
     assert(plugin:preload(job) and #calls == count+1 and calls[#calls].name == "ffmpeg")
-    if mode == "old" then assert(state.vimg_probe_available ~= false)
-    else assert(state.vimg_probe_available == false) end
+    if mode == "old" then assert(state.gridthumb_probe_available ~= false)
+    else assert(state.gridthumb_probe_available == false) end
 end
 for _, mode in ipairs({"error", "json", "incomplete"}) do
     reset()
@@ -80,7 +80,7 @@ for _, mode in ipairs({"error", "json", "incomplete"}) do
     elseif mode == "json" then meta = nil
     else meta = {format={},streams={}} end
     assert(plugin:preload(job) and calls[#calls].name == "ffmpeg")
-    assert(state.vimg_preview_available ~= false, "a per-file failure must not disable native capability")
+    assert(state.gridthumb_preview_available ~= false, "a per-file failure must not disable native capability")
 end
 reset()
 job.skip = 91

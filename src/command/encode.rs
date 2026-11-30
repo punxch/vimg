@@ -168,7 +168,7 @@ impl EncoderState {
         // SVT-AV1 lp (Level of Parallelism) 2 instead of the subprocess
         // pipeline's 4: lp does not change the bitstream (verified byte-
         // identical) but cuts the in-process encoder's peak working set by
-        // ~100MB (PPCS 59 -> 42), which matters now that SVT shares vimg's
+        // ~100MB (PPCS 59 -> 42), which matters now that SVT shares gridthumb's
         // process and the 512MB ADR budget.
         options.set("svtav1-params", "lp=2");
         let encoder: ffmpeg::encoder::Video = encoder
@@ -283,7 +283,7 @@ mod tests {
 
     fn temp_output(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "vimg-encode-test-{name}-{}.avif",
+            "gridthumb-encode-test-{name}-{}.avif",
             std::process::id()
         ))
     }

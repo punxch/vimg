@@ -1045,7 +1045,7 @@ mod native {
 
     pub(super) fn publish(path: &Path, jpeg: &[u8]) -> anyhow::Result<()> {
         let temporary = path.with_file_name(format!(
-            ".vimg-preview-{}-{:016x}.tmp",
+            ".gridthumb-preview-{}-{:016x}.tmp",
             std::process::id(),
             fastrand::u64(..)
         ));

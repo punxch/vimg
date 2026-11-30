@@ -118,7 +118,7 @@ def fixtures(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vimg", required=True, type=Path)
+    parser.add_argument("--gridthumb", required=True, type=Path)
     parser.add_argument("--fixtures", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
@@ -127,11 +127,11 @@ def main():
     videos = [args.fixtures / name for name in ["closed.mkv", "sparse.mkv", "hevc-idr.mkv", "hevc-cra.mkv",
                                                "hevc-bla.mkv", "hevc-1080.mkv", "hevc-4k.mkv"]]
     subprocess.run([sys.executable, "-B", "-X", "utf8", str(Path(__file__).with_name("test-static-preview.py")),
-                    "--vimg", str(args.vimg), "--timings", "--output-dir", str(args.output_dir / "images"),
+                    "--gridthumb", str(args.gridthumb), "--timings", "--output-dir", str(args.output_dir / "images"),
                     "--skip", "5", "--skip", "45", "--skip", "90", *map(str, videos)], check=True)
     rows = json.loads((args.output_dir / "images/results.json").read_text())
     subprocess.run([sys.executable, "-B", "-X", "utf8", str(Path(__file__).with_name("test-static-preview.py")),
-                    "--vimg", str(args.vimg), "--timings", "--dynamic-resolution", "--output-dir", str(args.output_dir / "changing"),
+                    "--gridthumb", str(args.gridthumb), "--timings", "--dynamic-resolution", "--output-dir", str(args.output_dir / "changing"),
                     "--skip", "5", "--skip", "45", "--skip", "90", str(args.fixtures / "changing.mkv")], check=True)
     rows += json.loads((args.output_dir / "changing/results.json").read_text())
     by_key = {(Path(r["file"]).name, r["skip"]): r for r in rows}
@@ -147,10 +147,10 @@ def main():
     # An invalid bitstream must not replace an already published cache.
     cache = args.output_dir / "preserved.jpg"
     cache.write_bytes(b"existing cache")
-    p = subprocess.run([str(args.vimg), "preview", "--output", str(cache), str(args.fixtures / "corrupt.mkv")], capture_output=True)
+    p = subprocess.run([str(args.gridthumb), "preview", "--output", str(cache), str(args.fixtures / "corrupt.mkv")], capture_output=True)
     assert p.returncode != 0 or not json.loads(p.stdout)["preview_written"], p.stdout
     assert cache.read_bytes() == b"existing cache"
-    assert not list(args.output_dir.glob(".vimg-preview-*.tmp"))
+    assert not list(args.output_dir.glob(".gridthumb-preview-*.tmp"))
     print("24 image cases and fast-seek/HEVC/corruption contracts passed", flush=True)
 
 

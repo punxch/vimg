@@ -70,7 +70,7 @@ def variants(directory, source):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--vimg', type=Path, required=True)
+    p.add_argument('--gridthumb', type=Path, required=True)
     p.add_argument('--baseline', type=Path)
     p.add_argument('--fixtures', type=Path, required=True)
     p.add_argument('--output-dir', type=Path, required=True)
@@ -105,7 +105,7 @@ def main():
     for name, skip, fast in cases:
         source = (a.fixtures / (name + '.mkv')).resolve()
         output = a.output_dir / f'{name}-{skip}.jpg'
-        out, err = run([a.vimg.resolve(), 'preview', '--timings', '--skip', skip, '--output', output, source])
+        out, err = run([a.gridthumb.resolve(), 'preview', '--timings', '--skip', skip, '--output', output, source])
         meta = json.loads(out)
         timing = [json.loads(s.split(' ', 1)[1]) for s in err.decode().splitlines()
                   if s.startswith('vimg-preview-timing ')][0]
@@ -119,7 +119,7 @@ def main():
             assert digest(before) == digest(output), (name, 'Selected frame changed')
         result.append(dict(name=name, skip=skip, metadata=meta, timing=timing, sha256=digest(output)))
     (a.output_dir / 'results.json').write_text(json.dumps(result, indent=2))
-    assert not list(a.output_dir.glob('.vimg-preview-*.tmp'))
+    assert not list(a.output_dir.glob('.gridthumb-preview-*.tmp'))
     print('Large Matroska Cues: nine selection, layout and conservative fallback cases passed')
 
 

@@ -1,6 +1,6 @@
-# Vimg
+# Gridthumb
 
-Vimg generates visual contact sheets from video and can run as a local service for preview clients.
+Gridthumb generates visual contact sheets from video and can run as a local service for preview clients.
 
 ## Language
 

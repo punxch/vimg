@@ -1,4 +1,4 @@
-// Compile the same implementation as vimg, with only the preview dependencies.
+// Compile the same implementation as gridthumb, with only the preview dependencies.
 #[path = "../../src/command/preview.rs"]
 mod preview;
 #[path = "../../src/command/probe.rs"]

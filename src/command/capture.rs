@@ -772,8 +772,11 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
     // windows are identical to the ffprobe fallback.
     let duration_s = (duration > 0)
         .then(|| {
-            format!("{:.6}", duration as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE))
-                .parse::<f32>()
+            format!(
+                "{:.6}",
+                duration as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE)
+            )
+            .parse::<f32>()
         })
         .transpose()?;
     let stream = input
@@ -1549,10 +1552,8 @@ mod probe_tests {
     fn preview_avif() -> PathBuf {
         // Reuse the in-process encoder to build a tiny real AVIF (1.5s, 64x64,
         // 20fps, 30 frames) that the probe can read, with no external fixtures.
-        let path = std::env::temp_dir().join(format!(
-            "vimg-probe-test-{}.avif",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("gridthumb-probe-test-{}.avif", std::process::id()));
         let mut encoder = crate::command::InProcessAvifEncoder::start(&path, 64, 64, 20.0, 30, 8)
             .expect("starting the in-process encoder");
         for frame in 0..30 {
@@ -1576,14 +1577,16 @@ mod probe_tests {
             source_time_base: None,
         };
         assert!(!none.complete());
-        assert!(ProbeFields {
-            duration_s: Some(1.5),
-            width: Some(64),
-            height: Some(64),
-            codec: Some("av1".to_owned()),
-            source_time_base: Some(Rational::new(1, 1_024)),
-        }
-        .complete());
+        assert!(
+            ProbeFields {
+                duration_s: Some(1.5),
+                width: Some(64),
+                height: Some(64),
+                codec: Some("av1".to_owned()),
+                source_time_base: Some(Rational::new(1, 1_024)),
+            }
+            .complete()
+        );
     }
 
     #[cfg(feature = "in-process-decode")]

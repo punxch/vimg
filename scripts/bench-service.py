@@ -2,8 +2,8 @@
 
 Windows, Python standard library only. Build the release tests first:
   cargo test --release --features in-process-decode --no-run
-Then supply the test executable (not target/release/vimg.exe):
-  python scripts/bench-service.py --test-exe target/release/deps/vimg-<hash>.exe \
+Then supply the test executable (not target/release/gridthumb.exe):
+  python scripts/bench-service.py --test-exe target/release/deps/gridthumb-<hash>.exe \
       --dll-dir D:/ffmpeg-dev/libav-deploy --output-dir .scratch/service-age
 
 Each process generates --jobs-per-process previews and checks their cache hits. Alternates whole
@@ -139,7 +139,7 @@ class WindowsCounters:
 
 def measure(args, round_index, arm, counters):
     repetitions = getattr(args, 'jobs_per_process', 10)
-    env = {key: value for key, value in os.environ.items() if not key.startswith('VIMG_')}
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GRIDTHUMB_')}
     env.update(VIMG_BENCH_PACED='1', VIMG_BENCH_PROFILE='1', VIMG_BENCH_VIDEO=str(args.video))
     env['VIMG_BENCH_REPETITIONS'] = str(repetitions)
     if args.dll_dir:

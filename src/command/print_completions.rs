@@ -15,7 +15,7 @@ impl PrintCompletions {
         clap_complete::generate(
             self.shell,
             &mut crate::Command::command(),
-            "vimg",
+            env!("CARGO_PKG_NAME"),
             &mut std::io::stdout(),
         );
     }

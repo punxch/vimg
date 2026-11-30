@@ -50,20 +50,20 @@ complete-fallback smoke run required for promotion.
 
 ```sh
 # auto — falls back VT→libav (VT fails on M4)
-$ vimg vcs -c3 -H160 -n9 --capture-backend auto input.mkv
+$ gridthumb vcs -c3 -H160 -n9 --capture-backend auto input.mkv
 capture fallback: videotoolbox attempt failed during decode …; retrying the next backend
 capture selected backend=libav
 
 # forced ffmpeg — works immediately
-$ vimg vcs -c3 -H160 -n9 --capture-backend ffmpeg input.mkv
+$ gridthumb vcs -c3 -H160 -n9 --capture-backend ffmpeg input.mkv
 capture selected backend=ffmpeg
 
 # forced libav — works (feature-on build)
-$ vimg vcs -c3 -H160 -n9 --capture-backend libav input.mkv
+$ gridthumb vcs -c3 -H160 -n9 --capture-backend libav input.mkv
 capture selected backend=libav
 
 # forced videotoolbox — fail-fast (feature-on macOS build)
-$ vimg vcs -c3 -H160 -n9 --capture-backend videotoolbox input.mkv
+$ gridthumb vcs -c3 -H160 -n9 --capture-backend videotoolbox input.mkv
 Error: videotoolbox attempt failed during decode …
 ```
 

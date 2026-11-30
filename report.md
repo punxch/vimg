@@ -1,5 +1,7 @@
 # Performance Optimization Report
 
+当前 Rust 命令为 `gridthumb vcs -c3 -H160 -n9 .\sample\input.mkv --output output.avif`，静态预览助手为 `gridthumb-preview`。以下历史记录中的命令、文件名和哈希对应各次测量所用版本。
+
 ## 2026-10-25：按需探测与 Cues 小规模原型，冷态收益未证实，未采用
 
 **两个原型减少了准备阶段的工作，组合热态补测 44.57→39.90ms（−10.48%），但没有证明稳定的

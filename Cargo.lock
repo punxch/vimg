@@ -605,6 +605,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "gridthumb"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "clap_complete",
+ "ctrlc",
+ "fastrand",
+ "ffmpeg-next",
+ "ffprobe",
+ "glyph_brush_layout",
+ "humantime",
+ "image",
+ "indicatif",
+ "mimalloc",
+ "rayon",
+ "serde_json",
+ "shell-escape",
+]
+
+[[package]]
+name = "gridthumb-preview"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ctrlc",
+ "fastrand",
+ "ffmpeg-next",
+ "serde_json",
+]
+
+[[package]]
 name = "half"
 version = "2.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1505,39 +1538,6 @@ name = "version-compare"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "852e951cb7832cb45cb1169900d19760cfa39b82bc0ea9c0e5a14ae88411c98b"
-
-[[package]]
-name = "vimg"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "clap_complete",
- "ctrlc",
- "fastrand",
- "ffmpeg-next",
- "ffprobe",
- "glyph_brush_layout",
- "humantime",
- "image",
- "indicatif",
- "mimalloc",
- "rayon",
- "serde_json",
- "shell-escape",
-]
-
-[[package]]
-name = "vimg-preview"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "ctrlc",
- "fastrand",
- "ffmpeg-next",
- "serde_json",
-]
 
 [[package]]
 name = "wasi"

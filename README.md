@@ -1,8 +1,8 @@
-# vimg
+# gridthumb
 CLI for video images. Generate animated video contact sheets fast.
 Uses _ffmpeg_.
 
-![](https://raw.githubusercontent.com/alexheretic/vimg/main/bbb.540p.avif)
+![](bbb.540p.avif)
 
 ### Command: vcs
 Create a new contact sheet for a video.
@@ -10,7 +10,7 @@ Create a new contact sheet for a video.
 Extracts capture frames and joins into sheet(s) then encodes into an animated, or static, vcs avif.
 
 ```
-vimg vcs [OPTIONS] -c <COLUMNS> -H <CAPTURE_HEIGHT> -n <NUMBER> <VIDEO>
+gridthumb vcs [OPTIONS] -c <COLUMNS> -H <CAPTURE_HEIGHT> -n <NUMBER> <VIDEO>
 ```
 
 See [examples](examples.md).
@@ -19,14 +19,14 @@ See [examples](examples.md).
 Extract capture bmp images from a video using ffmpeg.
 
 ```
-vimg extract [OPTIONS] -n <NUMBER> <VIDEO>
+gridthumb extract [OPTIONS] -n <NUMBER> <VIDEO>
 ```
 
 ### Command: join
 Join same-sized capture images into a single grid image.
 
 ```
-vimg join [OPTIONS] --columns <COLUMNS> --output <OUTPUT> <CAPTURE_IMAGES>...
+gridthumb join [OPTIONS] --columns <COLUMNS> --output <OUTPUT> <CAPTURE_IMAGES>...
 ```
 
 ### Command: serve
@@ -39,7 +39,7 @@ preview. If the service exits, the next request starts it again.
 To start the service manually:
 
 ```sh
-vimg serve --capture-backend auto
+gridthumb serve --capture-backend auto
 ```
 
 The service is single-instance by default. Starting it again exits successfully
@@ -50,7 +50,7 @@ and `vcs` can still run while the service is active.
 On a cache miss, the plugin first shows a static keyframe, then requests the
 animated grid. Static extraction uses one software decoding thread to avoid
 hardware-device startup for a single frame; the service uses its selected backend.
-On an empty static cache, builds with `in-process-decode` use `vimg preview` to
+On an empty static cache, builds with `in-process-decode` use `gridthumb preview` to
 probe, seek, scale and encode JPEG in one process, with one input open and full
 stream discovery. The native path covers a single progressive 8-bit YUV420
 H.264/HEVC stream in Matroska or MP4/MOV without autorotation. Cover art, ambiguous
@@ -83,7 +83,7 @@ retain filtering and one decoder thread: those cases did not show stable latency
 gains from the experimental options. These settings apply only to static
 previews; VCS decoding retains its own policy.
 
-`vimg preview --output <cache> --skip 0 --max-width 600 --max-height 900 --quality 75 <video>`
+`gridthumb preview --output <cache> --skip 0 --max-width 600 --max-height 900 --quality 75 <video>`
 prints metadata plus `native_preview` and `preview_written` flags. A successful
 JSON response with `preview_written: false` requires fallback, or an upper-bound
 seek refresh when `preview_upper_bound` is present. Images are encoded in memory
@@ -106,7 +106,7 @@ inspected CuePoints when the large-index fast path is used.
 Stage names can repeat after a retry; sum repeated stages when aggregating timings.
 
 Existing static images skip extraction. Their metadata, and installations too old
-for `preview`, use `vimg probe <video>` or ffprobe. Standard builds report the
+for `preview`, use `gridthumb probe <video>` or ffprobe. Standard builds report the
 missing native capability without starting ffprobe inside `preview`. The plugin
 caches unavailable capabilities for the Yazi session; per-file failures do not
 disable other files. Update both the executable and plugin, then restart Yazi to
@@ -114,12 +114,12 @@ use the combined path.
 
 The plugin publishes `vimg-gridthumb-request` messages through Yazi DDS. The
 service receives them with `ya sub`, runs the equivalent of
-`vimg vcs -c3 -H160 -n9 <video> --output <file-cache>.avif` in-process, and
+`gridthumb vcs -c3 -H160 -n9 <video> --output <file-cache>.avif` in-process, and
 publishes `gridthumb-avif-ready` back to the requesting Yazi instance with
 `ya pub-to`. Duplicate cache requests share one job. By default, one preview
 runs while up to nine wait; the newest queued preview runs next. At capacity,
 a new request replaces the oldest queued job, preserving jobs already running.
-Use `vimg serve --jobs 4` (or `-j4`) to increase concurrent previews when batch
+Use `gridthumb serve --jobs 4` (or `-j4`) to increase concurrent previews when batch
 throughput matters more than first-preview latency and memory use. `--jobs`
 accepts 1 through 10; running and queued jobs together remain capped at ten.
 If all ten are already running, a new distinct request receives `busy`.
@@ -130,7 +130,7 @@ and a queued job with no remaining requester is removed. Hovering another file
 or switching tabs also sends `vimg-gridthumb-cancel` with the previous `cache`,
 including when the new file already has a cache or needs no video preview.
 Running jobs finish and populate their caches. Shared requests from other
-instances and ordinary requests without `latest` remain intact; `vimg send`
+instances and ordinary requests without `latest` remain intact; `gridthumb send`
 keeps its batch behavior. Interactive interest and cancellation use the DDS
 sender ID, and cancellation only matches that sender's current cache.
 When a result is ready, the plugin forces a preview refresh for the hovered
@@ -141,19 +141,19 @@ With the native backend on Windows hybrid CPUs, `serve --cpu-policy auto`
 latency stable. Core types come from Windows; existing process affinity or
 process-default CPU Sets are preserved. Homogeneous CPUs, multiple processor
 groups, other platforms and explicit `--capture-backend ffmpeg` keep OS scheduling. Use
-`vimg serve --cpu-policy all` to keep all allowed cores available, for example
+`gridthumb serve --cpu-policy all` to keep all allowed cores available, for example
 when comparing throughput for batches. This policy only affects the service;
-standalone `vimg vcs` commands keep OS scheduling.
+standalone `gridthumb vcs` commands keep OS scheduling.
 
 Copy [`gridthumb.yazi`](gridthumb.yazi) into Yazi's plugin directory and call
-`require("gridthumb"):setup()` from `init.lua`. `vimg send` remains available
+`require("gridthumb"):setup()` from `init.lua`. `gridthumb send` remains available
 as a command-line DDS publisher for diagnostics and compatibility.
 
-Use an absolute `vimg` path if the executable on PATH is an older version:
+Use an absolute `gridthumb` path if the executable on PATH is an older version:
 
 ```lua
 require("gridthumb"):setup {
-    vimg = "D:/Repo/Rust/vimg/target/gridthumb-dev-runtime/vimg.exe",
+    gridthumb = "D:/tools/gridthumb/target/gridthumb-dev-runtime/gridthumb.exe",
     -- Optional: use the ya executable shipped with the Yazi you are running.
     ya = "D:/Repo/Rust/yazi/target/release-windows/ya.exe",
     -- Optional service settings; defaults to one worker with automatic decoding.
@@ -161,9 +161,11 @@ require("gridthumb"):setup {
 }
 ```
 
-This path is used for service startup, probing and static previews. Set
+The plugin uses this path for service startup, probing and static previews.
+Existing configurations using the `vimg` option can switch to `gridthumb`
+and point it at the renamed executable. Set
 `auto_start = false` to manage the service manually. Automatic startup requires
-an updated `vimg` with the `vimg-gridthumb-ping`/`gridthumb-service-ready` DDS
+an updated `gridthumb` with the `vimg-gridthumb-ping`/`gridthumb-service-ready` DDS
 handshake. The `ya` option passes `--ya <path>` to the service for both DDS
 subscription and notifications; without it, the service uses `ya` from PATH.
 The CLI must match the running Yazi version, particularly when a custom build
@@ -201,7 +203,7 @@ Build release tests with `cargo test --release --features in-process-decode --no
 then pass the resulting test executable to the benchmark:
 
 ```powershell
-python scripts/bench-service.py --test-exe target/release/deps/vimg-<hash>.exe --dll-dir D:/ffmpeg-dev/libav-deploy --output-dir .scratch/service-budget --jobs-per-process 50 --max-p95-seconds 1.3 --max-peak-mb 512
+python scripts/bench-service.py --test-exe target/release/deps/gridthumb-<hash>.exe --dll-dir D:/ffmpeg-dev/libav-deploy --output-dir .scratch/service-budget --jobs-per-process 50 --max-p95-seconds 1.3 --max-peak-mb 512
 ```
 
 Use your libav DLL directory and a new output directory for each run. The script
@@ -226,7 +228,7 @@ package a small `avfilter` alongside the existing codec/container libraries:
 ```powershell
 $env:PKG_CONFIG_PATH='D:/ffmpeg-dev/ffmpeg-8.1.2-full_build-shared/lib/pkgconfig'
 cargo build --profile preview --features in-process-decode
-python -B -X utf8 scripts/build-preview-runtime.py --exe target/preview/vimg.exe --runtime-dir D:/ffmpeg-dev/libav-deploy --output-dir target/preview-runtime
+python -B -X utf8 scripts/build-preview-runtime.py --exe target/preview/gridthumb.exe --runtime-dir D:/ffmpeg-dev/libav-deploy --output-dir target/preview-runtime
 ```
 
 The Cargo `preview` profile inherits release settings and optimizes Rust code
@@ -245,18 +247,18 @@ indicates a failed package check. Nothing is installed globally.
 Only `avfilter` is replaced. It retains `buffer`, `buffersink`, `scale`, `format`
 and the always-built audio buffer endpoints; all supplied codec, container and
 other runtime DLLs are copied unchanged, including the SVT-AV1 capability.
-Run `target/preview-runtime/vimg.exe` to use the adjacent DLLs. Build provenance
+Run `target/preview-runtime/gridthumb.exe` to use the adjacent DLLs. Build provenance
 and performance measurements are recorded in [report.md](report.md).
 
-For faster static previews, build the optional `vimg-preview` helper. It compiles
+For faster static previews, build the optional `gridthumb-preview` helper. It compiles
 the same preview/probe implementation with fewer Rust dependencies. Its private
 runtime contains H.264/HEVC/MJPEG decoders, a JPEG encoder, Matroska/MOV demuxers,
 and the preview filters. Keep this runtime in its own directory: VCS and the
-service need the full `vimg` package and its original codec/container libraries.
+service need the full `gridthumb` package and its original codec/container libraries.
 
 ```powershell
-cargo build --locked --profile preview -p vimg-preview
-python -B -X utf8 scripts/build-static-preview-runtime.py --exe target/preview/vimg-preview.exe --source-archive target/preview-ffmpeg/ffmpeg-8.1.2.tar.xz --output-dir target/static-preview-runtime
+cargo build --locked --profile preview -p gridthumb-preview
+python -B -X utf8 scripts/build-static-preview-runtime.py --exe target/preview/gridthumb-preview.exe --source-archive target/preview-ffmpeg/ffmpeg-8.1.2.tar.xz --output-dir target/static-preview-runtime
 ```
 
 The source archive is cached by the full runtime build above. The helper script
@@ -270,24 +272,24 @@ Select the helper explicitly in Yazi's `init.lua` using its absolute path:
 
 ```lua
 require("gridthumb"):setup({
-    preview_helper = "D:/Repo/Rust/vimg/target/static-preview-runtime/vimg-preview.exe",
+    preview_helper = "D:/tools/gridthumb/target/static-preview-runtime/gridthumb-preview.exe",
 })
 ```
 
 The plugin calls the helper directly for Matroska/MOV-family extensions; other
-extensions use `vimg preview`. Missing, old or feature-disabled helpers fall
+extensions use `gridthumb preview`. Missing, old or feature-disabled helpers fall
 back to the full command and are skipped for the rest of the session. Per-file
-failures retain the existing metadata and FFmpeg fallback path. `vimg` and
+failures retain the existing metadata and FFmpeg fallback path. `gridthumb` and
 FFmpeg remain on PATH for these fallbacks and animated previews. Without this
-option, the plugin continues to use `vimg` for every preview.
+option, the plugin continues to use `gridthumb` for every preview.
 
 Validate preview behavior and compare warm, fresh-process release latency with:
 
 ```powershell
-python -B -X utf8 scripts/test-preview-fast.py --vimg target/preview-runtime/vimg.exe --fixtures .scratch/startup/preview-fixtures --output-dir .scratch/startup/preview-check
-python -B -X utf8 scripts/test-preview-cues.py --vimg target/preview-runtime/vimg.exe --fixtures .scratch/startup/cue-fixtures --output-dir .scratch/startup/cue-check
-python -B -X utf8 scripts/bench-static-preview.py --baseline <old-vimg.exe> --candidate target/preview-runtime/vimg.exe --video sample/input.mkv --output-dir .scratch/startup/preview-bench
-python -B -X utf8 scripts/test-preview-decode.py --baseline <old-vimg.exe> --candidate target/preview-runtime/vimg.exe --fixtures .scratch/startup/decode-fixtures --output-dir .scratch/startup/decode-check sample/input.mkv
+python -B -X utf8 scripts/test-preview-fast.py --gridthumb target/preview-runtime/gridthumb.exe --fixtures .scratch/startup/preview-fixtures --output-dir .scratch/startup/preview-check
+python -B -X utf8 scripts/test-preview-cues.py --gridthumb target/preview-runtime/gridthumb.exe --fixtures .scratch/startup/cue-fixtures --output-dir .scratch/startup/cue-check
+python -B -X utf8 scripts/bench-static-preview.py --baseline <old-gridthumb.exe> --candidate target/preview-runtime/gridthumb.exe --video sample/input.mkv --output-dir .scratch/startup/preview-bench
+python -B -X utf8 scripts/test-preview-decode.py --baseline <old-gridthumb.exe> --candidate target/preview-runtime/gridthumb.exe --fixtures .scratch/startup/decode-fixtures --output-dir .scratch/startup/decode-check sample/input.mkv
 ```
 
 Put FFmpeg/ffprobe on PATH for image checks and full runtime DLLs on PATH for the
@@ -317,22 +319,19 @@ The existing `stages_ms` medians remain available. The outside-native remainder
 is wall time minus the reported native span; it includes process creation,
 loading, CLI work, output and exit, so it must not be labeled DLL loading time.
 
-### Arch Linux
-Available in the [AUR](https://aur.archlinux.org/packages/vimg).
+### Using Cargo
 
-### Windows
-Pre-built **vimg.exe** included in the [latest release](https://github.com/alexheretic/vimg/releases/latest).
+Install the Rust CLI from this checkout:
 
-### Using cargo
-Latest release
 ```sh
-cargo install vimg
+cargo install --locked --path .
 ```
 
-Latest code direct from git
+Or install the branch directly:
+
 ```sh
-cargo install --git https://github.com/alexheretic/vimg
-``` 
+cargo install --locked --git https://github.com/punxch/vimg --branch gridthumb gridthumb
+```
 
 ### Requirements
 **ffmpeg** that's not too old should be in `$PATH`.
@@ -344,7 +343,7 @@ capability enables faster in-process decoding through ffmpeg's libav
 libraries:
 
 ```sh
-cargo install vimg --features in-process-decode
+cargo install --locked --path . --features in-process-decode
 ```
 
 This adds **libav development libraries** as a build-time dependency
@@ -355,7 +354,7 @@ fallback.
 
 ## Capture Backends
 
-Vimg supports multiple capture backends for frame extraction. The backend is
+Gridthumb supports multiple capture backends for frame extraction. The backend is
 selected with `--capture-backend`:
 
 | Policy | Behavior |
@@ -367,10 +366,10 @@ selected with `--capture-backend`:
 
 ```sh
 # Use the automatic fallback chain
-vimg vcs -c3 -H160 -n9 --capture-backend auto video.mkv
+gridthumb vcs -c3 -H160 -n9 --capture-backend auto video.mkv
 
 # Force the current production backend (compatibility / rollback)
-vimg vcs -c3 -H160 -n9 --capture-backend ffmpeg video.mkv
+gridthumb vcs -c3 -H160 -n9 --capture-backend ffmpeg video.mkv
 ```
 
 Named backends (`ffmpeg`, `libav`, `videotoolbox`) are **fail-fast**: if the
@@ -383,10 +382,10 @@ The `-T` flag controls how many sampling points are captured concurrently:
 
 ```sh
 # Auto (default: all sampling points run in parallel)
-vimg vcs -c3 -H160 -n9 -T0 video.mkv
+gridthumb vcs -c3 -H160 -n9 -T0 video.mkv
 
 # Limit to 4 concurrent ffmpeg processes
-vimg vcs -c3 -H160 -n9 -T4 video.mkv
+gridthumb vcs -c3 -H160 -n9 -T4 video.mkv
 ```
 
 `-T 0` (the default) means unbounded concurrency — all capture points run

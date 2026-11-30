@@ -43,7 +43,7 @@ def fixtures(root):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--vimg", required=True, type=Path)
+    p.add_argument("--gridthumb", required=True, type=Path)
     p.add_argument("--fixtures", required=True, type=Path)
     p.add_argument("--output-dir", required=True, type=Path)
     a = p.parse_args()
@@ -88,7 +88,7 @@ def main():
     ]:
         video = (a.output_dir if name in ["truncated.mkv", "corrupt.mkv"] else a.fixtures) / name
         output = a.output_dir / f"{name}-{skip}.jpg"
-        proc = subprocess.run([str(a.vimg), "preview", "--timings", "--skip", str(skip),
+        proc = subprocess.run([str(a.gridthumb), "preview", "--timings", "--skip", str(skip),
                                "--output", str(output), str(video)], capture_output=True, check=True)
         metadata = json.loads(proc.stdout)
         timing = [json.loads(line.split(" ", 1)[1]) for line in proc.stderr.decode().splitlines()
@@ -119,7 +119,7 @@ def main():
             assert timing["lookahead_packets"] == 1, row
         if name == "corrupt.mkv":
             assert timing["attempts"] == 2 and timing["seek_mode"] == "backward", row
-    assert not list(a.output_dir.glob(".vimg-preview-*.tmp"))
+    assert not list(a.output_dir.glob(".gridthumb-preview-*.tmp"))
     print("Bounded lookahead: eight selection, configuration and damaged-candidate cases passed")
 
 

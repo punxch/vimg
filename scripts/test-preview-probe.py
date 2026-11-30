@@ -1,6 +1,6 @@
-"""Compare vimg probe's preview metadata against the installed ffprobe.
+"""Compare gridthumb probe's preview metadata against the installed ffprobe.
 
-Example: python scripts/test-preview-probe.py --vimg target/release/vimg.exe sample/input.mkv
+Example: python scripts/test-preview-probe.py --gridthumb target/release/gridthumb.exe sample/input.mkv
 The native build needs its libav shared libraries on the loader search path.
 """
 import argparse
@@ -30,7 +30,7 @@ def preview_fields(metadata):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vimg", default="vimg")
+    parser.add_argument("--gridthumb", default="gridthumb")
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--output", type=Path)
     parser.add_argument("videos", nargs="+", type=Path)
@@ -42,7 +42,7 @@ def main():
             "-of", "json=c=1", str(video.resolve()),
         ]))
         candidate = json.loads(subprocess.check_output([
-            args.vimg, "probe", "--", str(video.resolve()),
+            args.gridthumb, "probe", "--", str(video.resolve()),
         ]))
         expected, actual = preview_fields(baseline), preview_fields(candidate)
         if actual != expected:

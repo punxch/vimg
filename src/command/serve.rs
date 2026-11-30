@@ -22,7 +22,7 @@ const MAX_JOBS: usize = 10;
 // remain readable by the plugin, but are not sufficient for server reuse.
 const CACHE_PROFILE: &str = "vimg-preview-3x3-h160-n9-f30-crf30-v1";
 
-/// Run as a service, receiving vimg jobs from Yazi DDS.
+/// Run as a service, receiving gridthumb jobs from Yazi DDS.
 #[derive(clap::Parser, Debug)]
 pub struct Serve {
     /// Yazi CLI executable, matching the version of the running Yazi.
@@ -39,7 +39,7 @@ pub struct Serve {
     pub cpu_policy: command::ServiceCpuPolicy,
 }
 
-/// Send a vimg job to the running service.
+/// Send a gridthumb job to the running service.
 #[derive(clap::Parser, Debug)]
 pub struct Send {
     /// Video file path.
@@ -350,9 +350,9 @@ fn add_subscriber(state: &mut QueueState, job: &Job, latest: bool) {
 impl Serve {
     pub fn run(self) -> anyhow::Result<()> {
         let Some(_instance) = super::service_instance::acquire()
-            .context("Cannot acquire the vimg preview service instance lock")?
+            .context("Cannot acquire the gridthumb preview service instance lock")?
         else {
-            println!("[serve] A vimg preview service is already running; exiting");
+            println!("[serve] A gridthumb preview service is already running; exiting");
             return Ok(());
         };
         self.configure_cpu_policy();
@@ -365,9 +365,9 @@ impl Serve {
             let capture_backend = self.capture_backend;
             let ya = self.ya.clone();
             thread::Builder::new()
-                .name(format!("vimg-worker-{worker_id}"))
+                .name(format!("gridthumb-worker-{worker_id}"))
                 .spawn(move || worker(worker_id, worker_scheduler, capture_backend, ya))
-                .context("Cannot start a vimg service worker")?;
+                .context("Cannot start a gridthumb service worker")?;
         }
 
         println!(
@@ -1058,7 +1058,7 @@ mod tests {
         assert_eq!(scheduler.submit(job("preview.avif")), SubmitResult::Queued);
         let active = scheduler.next();
         let mut vcs = command::Vcs::try_parse_from([
-            "vimg",
+            "gridthumb",
             "--capture-backend",
             "auto",
             "-c3",
@@ -1505,7 +1505,8 @@ mod tests {
 
     #[test]
     fn service_accepts_the_same_named_backend_policy_values_as_vcs() {
-        let serve = Serve::try_parse_from(["vimg", "--capture-backend", "videotoolbox"]).unwrap();
+        let serve =
+            Serve::try_parse_from(["gridthumb", "--capture-backend", "videotoolbox"]).unwrap();
 
         assert_eq!(
             serve.capture_backend,
@@ -1882,7 +1883,7 @@ mod tests {
     }
 
     fn temporary_test_dir(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("vimg-{label}-{}", fastrand::u64(..)));
+        let path = std::env::temp_dir().join(format!("gridthumb-{label}-{}", fastrand::u64(..)));
         fs::create_dir(&path).unwrap();
         path
     }

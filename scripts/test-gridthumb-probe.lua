@@ -6,7 +6,7 @@ ya = {
     json_decode = function() return decoded end,
 }
 Command = function(name)
-    assert(name == "vimg")
+    assert(name == "gridthumb")
     return {
         arg = function(self, args) commands[#commands + 1] = args; return self end,
         output = function() return output end,
@@ -25,7 +25,7 @@ plugin.list_meta = function(url, entries)
     return original, "fallback marker"
 end
 local function expect_fallback()
-    state.vimg_probe_available = nil
+    state.gridthumb_probe_available = nil
     local before = fallback
     local meta, err = plugin.list_preview_meta("a video.mkv")
     assert(meta == original and err == "fallback marker" and fallback == before + 1)
@@ -54,11 +54,11 @@ assert(plugin.has_pic(original), "native metadata must retain attached pictures"
 original.native_probe = false
 assert(plugin.list_preview_meta("a video.mkv") == original)
 local count = #commands
-assert(state.vimg_probe_available == false)
+assert(state.gridthumb_probe_available == false)
 plugin.list_preview_meta("a video.mkv")
 assert(#commands == count and fallback == before + 1, "feature-off helpers must be bypassed on later previews")
 for _, missing in ipairs({ "missing", "old" }) do
-    state.vimg_probe_available = nil
+    state.gridthumb_probe_available = nil
     if missing == "missing" then
         output = nil
     else
@@ -69,10 +69,10 @@ for _, missing in ipairs({ "missing", "old" }) do
     plugin.list_preview_meta("a video.mkv")
     assert(#commands == count, "missing/old helpers must only be attempted once per session")
 end
-state.vimg_probe_available = nil
+state.gridthumb_probe_available = nil
 output = { status = { success = false, code = 1 } }
 plugin.list_preview_meta("a video.mkv")
-assert(state.vimg_probe_available ~= false, "a bad input must not disable native probing for other files")
+assert(state.gridthumb_probe_available ~= false, "a bad input must not disable native probing for other files")
 for _, args in ipairs(commands) do
     assert(#args == 3 and args[1] == "probe" and args[2] == "--" and args[3] == "a video.mkv")
 end

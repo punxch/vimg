@@ -56,7 +56,9 @@ local function requests()
     end
     return result
 end
-reset { vimg = "D:/preview tools/vimg.exe", ya = "D:/Yazi tools/ya.exe", service_args = { "--jobs", "2" } }
+reset { vimg = "legacy-path" }
+assert(state.gridthumb == "legacy-path")
+reset { vimg = "legacy-path", gridthumb = "D:/preview tools/gridthumb.exe", ya = "D:/Yazi tools/ya.exe", service_args = { "--jobs", "2" } }
 request()
 assert(#requests() == 0 and #events == 1, "first request must wait for service readiness")
 request(nil, true)
@@ -65,7 +67,7 @@ assert(#events == 1)
 run_start()
 assert(launched == 1 and #requests() == 1 and requests()[1].refresh)
 assert(requests()[1].latest and not state.service_starting)
-assert(events[2][2][1] == '"D:/preview tools/vimg.exe" serve --ya "D:/Yazi tools/ya.exe" "--jobs" "2"')
+assert(events[2][2][1] == '"D:/preview tools/gridthumb.exe" serve --ya "D:/Yazi tools/ya.exe" "--jobs" "2"')
 assert(#notifications == 0)
 -- Already running: probe it without starting another executable.
 request()

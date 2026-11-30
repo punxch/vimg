@@ -9,7 +9,7 @@
 - [x] At least 30 warm runs use rotated, interleaved ordering against aligned software libav and FFmpeg paths.  
   → 30 rotated, interleaved pairs completed. Raw observations are in `../promotion-gate-results.tsv`; see `../promotion-gate-report.md`.
 - [ ] VideoToolbox warm P95 is below 1.0 second on the representative Preview profile.  
-  → **Not measurable.** VideoToolbox fails before returning a hardware frame. FFmpeg 8.1.2's CLI and installed official `hw_decode.c` example reproduce the same VideoToolbox session-initialization failure, so this is not isolated to Vimg's transfer path or the Rust bindings.
+  → **Not measurable.** VideoToolbox fails before returning a hardware frame. FFmpeg 8.1.2's CLI and installed official `hw_decode.c` example reproduce the same VideoToolbox session-initialization failure, so this is not isolated to Gridthumb's transfer path or the Rust bindings.
 - [ ] VideoToolbox wall time improves at least 15% over aligned software libav.  
   → **Not measurable** (VT failure). Software libav's result is not substituted for the required VT-vs-libav comparison.
 - [ ] VideoToolbox user CPU improves at least 70% over aligned software libav.  
@@ -38,7 +38,7 @@ and fallback observations separate from the warm distribution.
 
 The forced VideoToolbox failure was reproduced independently with FFmpeg's CLI
 and official C hardware-decoding example. Both fail during VideoToolbox session
-initialization before returning a hardware frame. Vimg's strict hardware-format
+initialization before returning a hardware frame. Gridthumb's strict hardware-format
 check is therefore behaving correctly by rejecting FFmpeg's software fallback.
 
 The completed gate rejects default promotion. `../promotion-gate-report.md`

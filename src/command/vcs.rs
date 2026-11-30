@@ -79,7 +79,7 @@ pub struct Vcs {
     #[arg(long, value_enum, default_value_t = command::DEFAULT_CAPTURE_BACKEND)]
     pub capture_backend: command::CaptureBackendPolicy,
 
-    /// Test-only authority manifest requested by `vimg authority record`.
+    /// Test-only authority manifest requested by `gridthumb authority record`.
     #[arg(skip)]
     pub(crate) authority_manifest: Option<PathBuf>,
 }
@@ -991,11 +991,13 @@ mod tests {
             command::CaptureAttemptError::Fatal(error) => error,
             command::CaptureAttemptError::Backend(error) => anyhow::anyhow!("{error}"),
         };
-        let mut vcs = Vcs::try_parse_from(["vimg", "-c3", "-H160", "-n9", "input.mkv"]).unwrap();
+        let mut vcs =
+            Vcs::try_parse_from(["gridthumb", "-c3", "-H160", "-n9", "input.mkv"]).unwrap();
         vcs.args.capture_frames = Some(30);
-        let output = TempOutputCleanup::new(
-            std::env::temp_dir().join(format!("vimg-deferred-encoder-{}.avif", fastrand::u64(..))),
-        );
+        let output = TempOutputCleanup::new(std::env::temp_dir().join(format!(
+            "gridthumb-deferred-encoder-{}.avif",
+            fastrand::u64(..)
+        )));
         let mut encoder = GridEncoder::new(&vcs, &output.path, 64, 64, false, false, true)
             .map_err(error_message)
             .unwrap();
@@ -1018,7 +1020,7 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "in-process-decode"))]
     fn preview_auto_vcs() -> Vcs {
         let mut vcs = Vcs::try_parse_from([
-            "vimg",
+            "gridthumb",
             "--capture-backend",
             "auto",
             "-c3",
@@ -1040,7 +1042,8 @@ mod tests {
 
     #[test]
     fn in_process_backends_require_the_fixed_preview_encoding_profile() {
-        let mut vcs = Vcs::try_parse_from(["vimg", "-c3", "-H160", "-n9", "input.mkv"]).unwrap();
+        let mut vcs =
+            Vcs::try_parse_from(["gridthumb", "-c3", "-H160", "-n9", "input.mkv"]).unwrap();
         vcs.args.capture_frames = Some(30);
         vcs.capture_backend = command::CaptureBackendPolicy::Libav;
 
@@ -1065,7 +1068,8 @@ mod tests {
 
     #[test]
     fn direct_vcs_skips_in_process_candidates_for_a_non_preview_profile() {
-        let mut vcs = Vcs::try_parse_from(["vimg", "-c3", "-H160", "-n9", "input.mkv"]).unwrap();
+        let mut vcs =
+            Vcs::try_parse_from(["gridthumb", "-c3", "-H160", "-n9", "input.mkv"]).unwrap();
         vcs.args.capture_frames = Some(30);
         vcs.avif_crf = 31;
 
@@ -1226,7 +1230,7 @@ mod tests {
     #[test]
     fn videotoolbox_uses_the_documented_capture_backend_value() {
         let vcs = Vcs::try_parse_from([
-            "vimg",
+            "gridthumb",
             "--capture-backend",
             "videotoolbox",
             "-c3",
@@ -1279,7 +1283,7 @@ mod tests {
     }
 
     fn temporary_test_dir(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("vimg-{label}-{}", fastrand::u64(..)));
+        let path = std::env::temp_dir().join(format!("gridthumb-{label}-{}", fastrand::u64(..)));
         fs::create_dir(&path).unwrap();
         path
     }

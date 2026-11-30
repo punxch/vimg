@@ -9,7 +9,7 @@
 > 慢 4–16%，不达 8% 推广门槛。剩余可操作空间回到下方 P1 小项。
 
 日期：2026-08-01  
-范围：`vimg vcs -c3 -H160 -n9 .\sample\input.mkv --output output.avif`，Windows、i9-12900K、RTX 3090  
+范围：`gridthumb vcs -c3 -H160 -n9 .\sample\input.mkv --output output.avif`，Windows、i9-12900K、RTX 3090\
 基线：当前默认 `auto -> libav`、进程内 probe、选择性 DT3、进程内 SVT-AV1/AVIF、`lp=2`
 
 ## 结论
@@ -91,7 +91,7 @@ HEVC 原生 decoder 也先以 `ff_hevc_nal_is_nonref()` 处理 `skip_frame`，�
 - 强制硬件后端不能静默软件 fallback；profile 必须打印 device、pixel format、hardware submitted/output/transfer。
 - 固定样本 270 source PTS、30 raw RGB grid hash、最终 AVIF SHA 全部一致；H.264 与 HEVC corpus 分开晋级。
 - warm ABBA 至少 12 轮/臂，hardware total P95 比当前 libav 至少快 8%，且 P95 不超过 1.3 s。
-- 峰值按 vimg、driver shared memory/专用显存、进程树分别记录；任何 surface 泄漏或第二次运行增长都直接否决。
+- 峰值按 gridthumb、driver shared memory/专用显存、进程树分别记录；任何 surface 泄漏或第二次运行增长都直接否决。
 - 强制 hardware failure 后 whole-attempt fallback 仍从 frame 0 重新开始，符合 ADR-0004。
 
 ## P0：三级 preroll discard
@@ -134,7 +134,7 @@ SVT-AV1 4.1 的官方参数文档说明 `lp` 同时控制线程数和 picture bu
 验收除统一 gate 外还应要求：
 
 - 新增 `encoder_setup`，不能把 setup 隐藏进 `receive_wait` 或 `tail`；
-- 绘制随时间变化的 vimg working set，确认是“错峰”而非采样漏峰；
+- 绘制随时间变化的 gridthumb working set，确认是“错峰”而非采样漏峰；
 - `lp=2/3/4` 已有权威 SHA 结果；调度实现改变后仍各重复 20 次，因为 SVT 官方没有承诺不同并行 level 一定产生相同 bitstream；
 - ADR-0001 仍写 512 MB active-job 上限，而现状 `lp=2` 精确 PeakWorkingSetSize 约 553 MB。新优化不得继续扩大这个未决偏差：要么回到 512 MB 内，要么先修订 ADR 的进程/进程树口径。
 
@@ -188,7 +188,7 @@ SVT public API 只有 init/send/receive/deinit/destroy 生命周期，没有跨�
 ## 统一实验与验收方法
 
 1. 固定 FFmpeg/SVT DLL、Windows 电源状态、温度和后台负载；每个 arm 先 warm，再做至少 12 轮 ABBA。另记录 cold 但不混入 warm P95。
-2. 每轮记录 wall、profile total、capture makespan、每 worker 分段、first grid、encoder setup/write/first packet/tail、CPU time、vimg PeakWorkingSetSize、process-tree peak、GPU video decode/PCIe copy。
+2. 每轮记录 wall、profile total、capture makespan、每 worker 分段、first grid、encoder setup/write/first packet/tail、CPU time、gridthumb PeakWorkingSetSize、process-tree peak、GPU video decode/PCIe copy。
 3. byte-preserving 轨道必须通过：270 source PTS、30 raw RGB grid SHA、最终 AVIF SHA `3f0fa2be39601e3b083287ddd0f66d603ff593b3dde82d12efae99954f3be4f2` 全相同。
 4. 先固定样本定位，再跑现有 11-file frame-selection corpus；H.264、HEVC、reference-B、开放 GOP、不同 fps/时基和异常 fallback 都要覆盖。
 5. 性能推广同时要求 warm P95 ≤ 1.3 s。ADR-0001 的 512 MB active-job RSS 与当前约 553 MB 精确峰值冲突，应在本轮一并收口，不能继续只比较相对内存。

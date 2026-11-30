@@ -7,6 +7,6 @@ cargo +nightly fmt -- --check
 
 cargo build --release
 
-cp "${CARGO_TARGET_DIR:-./target}/release/vimg" ~/bin/vimg
+cp "${CARGO_TARGET_DIR:-./target}/release/gridthumb" ~/bin/gridthumb
 
-ls -lh ~/bin/vimg
+ls -lh ~/bin/gridthumb

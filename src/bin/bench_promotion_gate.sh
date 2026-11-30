@@ -19,9 +19,9 @@
 
 set -euo pipefail
 
-BINARY="${BINARY:-./target/release/vimg}"
+BINARY="${BINARY:-./target/release/gridthumb}"
 VIDEO="${VIDEO:-./sample/input.mkv}"
-OUTDIR="${OUTDIR:-/tmp/vimg-promotion-gate}"
+OUTDIR="${OUTDIR:-/tmp/gridthumb-promotion-gate}"
 WARMUP="${WARMUP:-3}"
 RUNS="${RUNS:-30}"
 FALLBACK_RUNS="${FALLBACK_RUNS:-5}"
@@ -275,7 +275,7 @@ FFMPEG_VERSION="$(ffmpeg -hide_banner -version 2>/dev/null | awk 'NR == 1 { prin
   echo "**FFmpeg:** $FFMPEG_VERSION"
   echo "**Binary:** \`cargo build --release --features in-process-decode\`"
   echo "**Fixture:** \`$VIDEO\`"
-  echo "**Profile:** \`vimg vcs -c3 -H160 -n9 --capture-backend <backend>\`"
+  echo "**Profile:** \`gridthumb vcs -c3 -H160 -n9 --capture-backend <backend>\`"
   echo "**Methodology:** $WARMUP warmups, then $RUNS rotated/interleaved warm pairs"
   echo
   echo "Raw observations: \`$RAW_RESULTS\`"
@@ -308,8 +308,8 @@ FFMPEG_VERSION="$(ffmpeg -hide_banner -version 2>/dev/null | awk 'NR == 1 { prin
   echo "Independent probes reproduced the same VideoToolbox session-initialization"
   echo "failure with FFmpeg $FFMPEG_VERSION's own CLI and its installed official"
   echo "\`hw_decode.c\` example, including on a newly generated two-second 1080p"
-  echo "H.264 fixture. That falsifies a Vimg transfer-path or Rust-binding-specific"
-  echo "cause: the failure occurs below Vimg before any hardware frame is returned."
+  echo "H.264 fixture. That falsifies a Gridthumb transfer-path or Rust-binding-specific"
+  echo "cause: the failure occurs below Gridthumb before any hardware frame is returned."
   echo
   echo "## First-process observations"
   echo

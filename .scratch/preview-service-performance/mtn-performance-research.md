@@ -2,11 +2,11 @@
 
 调研日期：2026-07-30  
 上游版本：`movie_thumbnailer/mtn` commit [`4e1ec98d`](https://gitlab.com/movie_thumbnailer/mtn/-/commit/4e1ec98d315f24708b5d18e24fca7b2a537d7cd7)  
-目标负载：`vimg vcs -c3 -H160 -n9 sample/input.mkv --output output.avif`，即 9 个采样点、每点 1.5 秒内取 30 帧，合成为 30 个 852×480 网格帧并编码为动画 AVIF。
+目标负载：`gridthumb vcs -c3 -H160 -n9 sample/input.mkv --output output.avif`，即 9 个采样点、每点 1.5 秒内取 30 帧，合成为 30 个 852×480 网格帧并编码为动画 AVIF。
 
 ## 结论
 
-**mtn 的整体实现不适合替换当前动画 VCS 管线，预计不会改善端到端墙钟时间。** 它针对的是“每个时间点取一张静态图，最后保存一张静态网格”：单个 demux/decoder 上下文串行执行 9 次 seek，每次只解出一张图，所有图完成后才保存网格。当前 vimg 则让 9 个采样点并行解码各自连续的 30 帧，并通过有界 lockstep 流与 AVIF 编码重叠。把 mtn 的串行模型扩展到本负载会把九路解码放回关键路径，且 mtn 没有动画输出、硬件解码或跨阶段流水线。
+**mtn 的整体实现不适合替换当前动画 VCS 管线，预计不会改善端到端墙钟时间。** 它针对的是“每个时间点取一张静态图，最后保存一张静态网格”：单个 demux/decoder 上下文串行执行 9 次 seek，每次只解出一张图，所有图完成后才保存网格。当前 gridthumb 则让 9 个采样点并行解码各自连续的 30 帧，并通过有界 lockstep 流与 AVIF 编码重叠。把 mtn 的串行模型扩展到本负载会把九路解码放回关键路径，且 mtn 没有动画输出、硬件解码或跨阶段流水线。
 
 mtn 只有两个值得单独做微型基准的细节；两项原型以及后续与 VideoToolbox 的组合验证已经完成：
 
@@ -52,7 +52,7 @@ mtn 创建一个可复用的 `SwsContext`，把命中的解码帧用 `SWS_BILINE
 
 随后它逐像素调用 `gdImageSetPixel`/`gdImageColorResolve`，把 RGB AVFrame 转为 GD 图像；再用 `gdImageCopy` 把 tile 放进完整网格。时间戳也绘制在每个临时 tile 上。[逐像素 RGB→GD](https://gitlab.com/movie_thumbnailer/mtn/-/blob/4e1ec98d315f24708b5d18e24fca7b2a537d7cd7/src/mtn.c#L939-952) [网格 copy](https://gitlab.com/movie_thumbnailer/mtn/-/blob/4e1ec98d315f24708b5d18e24fca7b2a537d7cd7/src/mtn.c#L1215-1233) [标签与入网格](https://gitlab.com/movie_thumbnailer/mtn/-/blob/4e1ec98d315f24708b5d18e24fca7b2a537d7cd7/src/mtn.c#L3369-3445)
 
-这一逐像素 GD 转换对仅 9 张静态 tile 尚可，但若扩展到 270 张 tile，会增加不必要的函数调用和颜色解析；vimg 当前直接持有连续 RGB buffer，更适合动画数据流。
+这一逐像素 GD 转换对仅 9 张静态 tile 尚可，但若扩展到 270 张 tile，会增加不必要的函数调用和颜色解析；gridthumb 当前直接持有连续 RGB buffer，更适合动画数据流。
 
 ### 1.5 输出是单张图片，不是动画编码管线
 
@@ -68,7 +68,7 @@ mtn 的采样循环没有外层线程池或每采样点 worker；仓库的 TODO 
 
 它没有显式设置 `AVCodecContext.thread_count`，因此只可能获得所选 decoder 的 libavcodec 默认内部并行，不能并发执行九个 seek。FFmpeg 文档说明 frame threading 会引入每线程一帧的解码延迟；这也解释了为什么本项目短 clip 原型中盲目增加每路 codec worker 没有持续收益。[FFmpeg `AVCodecContext` threading](https://ffmpeg.org/doxygen/trunk/structAVCodecContext.html)
 
-当前 vimg 已经为 9 个采样点各启动一个 worker，并用 frame barrier 让第 N 个动画网格的九张 tile 同步到达；channel 总容量为每路两帧。[当前 `stream_pipe`](../../src/command/extract.rs#L230-L310) [当前 worker/FFmpeg 命令](../../src/command/extract.rs#L351-L447)
+当前 gridthumb 已经为 9 个采样点各启动一个 worker，并用 frame barrier 让第 N 个动画网格的九张 tile 同步到达；channel 总容量为每路两帧。[当前 `stream_pipe`](../../src/command/extract.rs#L230-L310) [当前 worker/FFmpeg 命令](../../src/command/extract.rs#L351-L447)
 
 ### 硬件解码
 
@@ -78,7 +78,7 @@ mtn 的采样循环没有外层线程池或每采样点 worker；仓库的 TODO 
 
 ### I/O 与生命周期
 
-mtn 的优势是单进程、单次 open/probe、没有 rawvideo 子进程 pipe；但它没有把解码、网格组成和编码重叠。当前 vimg 的九路子进程确有重复 open/probe 和 pipe 成本，但它们并行工作，且第一张完整网格一到就开始向 SVT-AV1 编码器写入。此前进程内 libavformat/libavcodec 原型已表明，移除子进程和 pipe 只带来约 2.8% 热态平均墙钟收益，并伴随更高 RSS；mtn 没有新的 I/O 技巧可改变该结论。
+mtn 的优势是单进程、单次 open/probe、没有 rawvideo 子进程 pipe；但它没有把解码、网格组成和编码重叠。当前 gridthumb 的九路子进程确有重复 open/probe 和 pipe 成本，但它们并行工作，且第一张完整网格一到就开始向 SVT-AV1 编码器写入。此前进程内 libavformat/libavcodec 原型已表明，移除子进程和 pipe 只带来约 2.8% 热态平均墙钟收益，并伴随更高 RSS；mtn 没有新的 I/O 技巧可改变该结论。
 
 ## 3. 可借鉴点逐项判断
 
@@ -90,7 +90,7 @@ mtn 的优势是单进程、单次 open/probe、没有 rawvideo 子进程 pipe�
 | `skip_frame=AVDISCARD_NONREF` | 稀疏截图时少解非参考帧 | 不能全程使用。FFmpeg 定义它会丢弃全部非参考帧，动画会缺帧并依赖 CFR 复制；仅可研究“预滚时开启、起点前关闭” |
 | `SWS_BILINEAR` | 比更高质量 scaler 更偏速度 | 值得作为可选质量档做 A/B；当前要求是 bicubic，直接替换不等价 |
 | 复用一个 `SwsContext`/RGB buffer | 避免每张静态图重新分配 scaler | 当前每个持续 worker 本身已复用 FFmpeg filter context；进程内原型也能复用，不是 mtn 独有收益 |
-| 一次只保留一个 tile + 完整静态网格 | 静态输出内存小 | 当前 vimg 已用每路容量 2 的有界流，且必须同步九张 tile；没有可观的新节省 |
+| 一次只保留一个 tile + 完整静态网格 | 静态输出内存小 | 当前 gridthumb 已用每路容量 2 的有界流，且必须同步九张 tile；没有可观的新节省 |
 | GD 逐像素 RGB 转换和 `gdImageCopy` | 实现简单 | 对 270 tile 是退步；不应移植 |
 | `gdImageAvif` 保存最终网格 | 可输出静态 AVIF | 不支持 30 帧动画，不能替代当前 SVT-AV1 管线 |
 
@@ -113,7 +113,7 @@ FFmpeg 将 bilinear 与 bicubic 定义为不同的 scaler 算法，当前文档�
 
 ## 5. 证据边界
 
-本调研是源码架构比较，不是 mtn 与 vimg 的直接计时对比。mtn 当前不支持目标动画输出，因而不存在保持相同 9×30 帧、852×480、动画 AVIF 语义的公平命令行基准。若只测 mtn 的 3×3 静态 JPG/AVIF，结果主要回答“生成一张静态 contact sheet 多快”，不能回答本项目的动画 VCS 问题。
+本调研是源码架构比较，不是 mtn 与 gridthumb 的直接计时对比。mtn 当前不支持目标动画输出，因而不存在保持相同 9×30 帧、852×480、动画 AVIF 语义的公平命令行基准。若只测 mtn 的 3×3 静态 JPG/AVIF，结果主要回答“生成一张静态 contact sheet 多快”，不能回答本项目的动画 VCS 问题。
 
 本地样本经 `ffprobe` 读得 H.264、1920×1080、24000/1001 fps、总时长 3295.446s；这些数据只用于确认目标负载特征，没有据此宣称 mtn 的实测速度。可复现命令：
 
@@ -127,7 +127,7 @@ ffprobe -v error -select_streams v:0 \
 
 ### 6.1 Bilinear 缩放
 
-原型在同一 release 二进制中通过 `VIMG_PROTOTYPE_SCALE_FLAGS=bicubic|bilinear` 切换 scaler，避免重新编译影响配对结果。书签为 `prototype-mtn-bilinear`，提交 `cefff0a8`。
+原型在同一 release 二进制中通过 `GRIDTHUMB_PROTOTYPE_SCALE_FLAGS=bicubic|bilinear` 切换 scaler，避免重新编译影响配对结果。书签为 `prototype-mtn-bilinear`，提交 `cefff0a8`。
 
 六组交错配对中，排除第一组动态装载后：
 

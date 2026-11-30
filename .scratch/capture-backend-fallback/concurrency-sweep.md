@@ -3,7 +3,7 @@
 **Date:** 2026-07-30
 **Binary:** release (ffmpeg-only)
 **Fixture:** `./sample/input.mkv` (3.0 GB, 1080p H.264)
-**Command:** `vimg vcs -c3 -H160 -n9 -T<N> ./sample/input.mkv --output /tmp/out.avif`
+**Command:** `gridthumb vcs -c3 -H160 -n9 -T<N> ./sample/input.mkv --output /tmp/out.avif`
 **Warmup:** 1 run
 **Measurement runs:** 5 per concurrency level
 

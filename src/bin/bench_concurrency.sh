@@ -11,9 +11,9 @@
 
 set -euo pipefail
 
-BINARY="${BINARY:-./target/release/vimg}"
+BINARY="${BINARY:-./target/release/gridthumb}"
 VIDEO="${VIDEO:-./sample/input.mkv}"
-OUTDIR="${OUTDIR:-/tmp/vimg-concurrency-sweep}"
+OUTDIR="${OUTDIR:-/tmp/gridthumb-concurrency-sweep}"
 WARMUP_RUNS="${WARMUP_RUNS:-2}"
 MEASURE_RUNS="${MEASURE_RUNS:-5}"
 

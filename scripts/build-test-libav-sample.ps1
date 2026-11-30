@@ -10,7 +10,7 @@
 #      build, so the in-process SVT-AV1 matches the CLI subprocess build and
 #      the output is byte-identical)
 #   2. cargo test --features in-process-decode (needs the FFmpeg DLLs on PATH)
-#   3. warm runs of `vimg vcs -c3 -H160 -n9 sample/input.mkv --output ...`
+#   3. warm runs of `gridthumb vcs -c3 -H160 -n9 sample/input.mkv --output ...`
 #      with --profile; prints med/min/max per phase
 #   4. Get-FileHash check against the reference SHA-256
 #
@@ -26,7 +26,7 @@
 #   -Deploy            copy the fresh exe into the deploy DLL directory
 
 param(
-    [string]$RepoRoot = "D:\Repo\Rust\vimg",
+    [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$FfmpegDev = "D:\ffmpeg-dev",
     [string]$FfmpegShared = "",          # default: $FfmpegDev\ffmpeg-8.1.2-full_build-shared
     [string]$DeployDir = "",             # default: $FfmpegDev\libav-deploy
@@ -46,7 +46,7 @@ if (-not $DeployDir) { $DeployDir = Join-Path $FfmpegDev "libav-deploy" }
 $PkgConfigDir = Join-Path $FfmpegShared "lib\pkgconfig"
 $Sample = Join-Path $RepoRoot "sample\input.mkv"
 $Output = Join-Path $RepoRoot "output.avif"
-$Exe = Join-Path $RepoRoot "target\release\vimg.exe"
+$Exe = Join-Path $RepoRoot "target\release\gridthumb.exe"
 
 function FailIfMissing($Path, $What) {
     if (-not (Test-Path $Path)) {
@@ -77,7 +77,7 @@ try {
 }
 
 if ($Deploy) {
-    Write-Host "[deploy] copying vimg.exe -> $DeployDir" -ForegroundColor Yellow
+    Write-Host "[deploy] copying gridthumb.exe -> $DeployDir" -ForegroundColor Yellow
     Copy-Item $Exe $DeployDir -Force
 }
 
