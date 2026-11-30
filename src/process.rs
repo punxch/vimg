@@ -1,5 +1,13 @@
 use std::{borrow::Cow, ffi::OsStr, sync::Arc};
 
+pub(crate) fn probe_file(
+    path: &std::path::Path,
+) -> Result<ffprobe::FfProbe, ffprobe::FfProbeError> {
+    ffprobe::Config::builder()
+        .ffprobe_bin(crate::ffmpeg_tools::executable("ffprobe"))
+        .run(path)
+}
+
 #[allow(dead_code)]
 pub trait CommandExt {
     /// Adds an argument if `condition` otherwise noop.

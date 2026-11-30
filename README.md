@@ -223,6 +223,16 @@ and a small group's P95 is not a reliable latency guarantee.
 
 ## Install
 
+### Windows x64 release
+
+Download `gridthumb-windows-x64.zip` from a release that includes it. Extract
+the whole archive and use its `gridthumb.exe` for both the CLI and Yazi. The
+ZIP includes the native DLLs, full FFmpeg fallback tools, and the matching
+`gridthumb.yazi` plugin. The plugin needs one absolute Gridthumb path and
+the `ya` matching the running Yazi. The standalone `gridthumb.exe` release
+asset uses FFmpeg and ffprobe from your installation.
+[ZIP installation and Yazi configuration](docs/windows-zip.md)
+
 ### Minimal native Windows runtime
 
 Build the executable with FFmpeg 8.1.2 development libraries, then build and
@@ -252,6 +262,19 @@ and the always-built audio buffer endpoints; all supplied codec, container and
 other runtime DLLs are copied unchanged, including the SVT-AV1 capability.
 Run `target/preview-runtime/gridthumb.exe` to use the adjacent DLLs. Build provenance
 and performance measurements are recorded in [report.md](report.md).
+
+To reproduce the release package, set `FFMPEG_DIR` to the extracted Gyan
+8.1.2 full shared SDK before building. Pass its original `bin` directory so
+the packager can copy the two command-line tools, their full DLLs and notices.
+Run the verification from the repo with your Lua executable.
+
+```powershell
+$env:FFMPEG_DIR = 'D:/SDK/ffmpeg-8.1.2-full_build-shared'
+$env:PATH = "$env:FFMPEG_DIR/bin;$env:PATH"
+cargo build --release --locked --features in-process-decode
+python scripts/build-preview-runtime.py --exe target/release/gridthumb.exe --runtime-dir "$env:FFMPEG_DIR/bin" --output-dir target/native-package --release-zip target/gridthumb-windows-x64.zip
+python scripts/test-windows-package.py target/gridthumb-windows-x64.zip --lua (Get-Command lua).Source
+```
 
 For faster static previews, build the optional `gridthumb-preview` helper. It compiles
 the same preview/probe implementation with fewer Rust dependencies. Its private

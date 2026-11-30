@@ -6,6 +6,17 @@ end
 local function file_stat(url)
 	return (fs.stat or fs.cha)(url)
 end
+local fallback_directory = ya.sync(function(state) return state.fallback_dir end)
+local function ffmpeg_tool(name)
+	local directory = fallback_directory()
+	if directory then
+		local path = directory .. name .. ".exe"
+		if file_stat(Url(path)) then
+			return path
+		end
+	end
+	return name
+end
 local gridthumb_preview_available = ya.sync(function(state, available)
 	if available ~= nil then
 		state.gridthumb_preview_available = available
@@ -154,6 +165,12 @@ end
 function M:setup(options)
 	options = options or {}
 	self.gridthumb = options.gridthumb or options.vimg or "gridthumb"
+	-- Only derive executable paths from a configured absolute Windows path.
+	self.fallback_dir = nil
+	if self.gridthumb:match("^%a:[/\\]") or self.gridthumb:match("^[/\\][/\\]") then
+		local parent = self.gridthumb:match("^(.*[/\\])[^/\\]+$")
+		if parent then self.fallback_dir = parent .. "fallback/" end
+	end
 	self.ya = options.ya
 	self.auto_start = options.auto_start ~= false
 	self.service_args = options.service_args or {}
@@ -327,7 +344,7 @@ function M:preload(job)
 		-- Keep decoding on the CPU; animated grids use the service's backend.
 		-- Bound filter and JPEG worker startup for this single-frame command.
 		-- stylua: ignore
-		local cmd = Command("ffmpeg"):arg({
+		local cmd = Command(ffmpeg_tool("ffmpeg")):arg({
 			"-v", "quiet", "-threads", 1, "-filter_threads", 1,
 			"-skip_frame", "nokey",
 			"-an", "-sn", "-dn",
@@ -524,7 +541,7 @@ function M.prepare_preview(job, cache)
 end
 
 function M.list_meta(url, entries)
-	local cmd = Command("ffprobe"):arg { "-v", "quiet" }
+	local cmd = Command(ffmpeg_tool("ffprobe")):arg { "-v", "quiet" }
 	if not entries:find("attached_pic", 1, true) then
 		cmd:arg { "-select_streams", "v" }
 	end

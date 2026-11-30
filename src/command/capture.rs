@@ -812,7 +812,7 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
 }
 
 fn ffprobe_fields(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
-    let probe = ffprobe::ffprobe(video)?;
+    let probe = crate::process::probe_file(video)?;
     let stream = probe
         .streams
         .iter()

@@ -109,7 +109,7 @@ impl AuthorityVerify {
             "[0:{}][1:{}]ssim=stats_file=-",
             reference.stream_index, candidate.stream_index
         );
-        let output = Command::new("ffmpeg")
+        let output = Command::new(crate::ffmpeg_tools::executable("ffmpeg"))
             .arg2("-v", "error")
             .arg2("-i", &self.reference)
             .arg2("-i", &self.candidate)
@@ -658,7 +658,7 @@ impl AnimationStructure {
 }
 
 fn inspect_animation(path: &Path) -> anyhow::Result<AnimationStructure> {
-    let output = Command::new("ffprobe")
+    let output = Command::new(crate::ffmpeg_tools::executable("ffprobe"))
         .arg2("-v", "error")
         .arg("-count_frames")
         .arg("-show_streams")
@@ -922,7 +922,7 @@ fn decode_visual_references(
     fs::create_dir(frames_dir)
         .context("decoding failed: could not create decoded-frame directory")?;
     let template = frames_dir.join("frame-%03d.png");
-    let decode = Command::new("ffmpeg")
+    let decode = Command::new(crate::ffmpeg_tools::executable("ffmpeg"))
         .arg2("-v", "error")
         .arg2("-i", output_path)
         .arg2("-map", format!("0:{}", structure.stream_index))

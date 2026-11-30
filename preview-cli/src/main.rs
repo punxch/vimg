@@ -1,4 +1,6 @@
 // Compile the same implementation as gridthumb, with only the preview dependencies.
+#[path = "../../src/ffmpeg_tools.rs"]
+mod ffmpeg_tools;
 #[path = "../../src/command/preview.rs"]
 mod preview;
 #[path = "../../src/command/probe.rs"]

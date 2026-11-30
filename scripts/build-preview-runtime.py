@@ -15,7 +15,9 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
+import zipfile
 
 VERSION = "8.1.2"
 SOURCE_URL = f"https://ffmpeg.org/releases/ffmpeg-{VERSION}.tar.xz"
@@ -130,11 +132,40 @@ def build_filter(args):
         marker.write_text(json.dumps(inputs, indent=2))
     env = os.environ.copy()
     env["PATH"] = os.pathsep.join(map(str, [args.mingw_bin, args.nasm.parent, args.bash.parent])) + os.pathsep + env["PATH"]
+    make = args.mingw_bin / "mingw32-make.exe"
+    if not make.is_file():
+        make = args.mingw_bin / "make.exe"
     with (root / "make.log").open("w") as log:
-        subprocess.run([str(args.mingw_bin / "make.exe"), f"-j{args.jobs}",
+        subprocess.run([str(make), f"-j{args.jobs}",
                         "SHELL=" + short_path(args.bash.with_name("sh.exe")), "libavfilter/avfilter-11.dll"],
                        cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
     return build / "libavfilter/avfilter-11.dll", inputs
+
+
+def add_release_files(runtime_bin, directory):
+    repo = Path(__file__).resolve().parents[1]
+    fallback = directory / "fallback"
+    fallback.mkdir()
+    for name in [*LIBRARIES, "swresample-6.dll", "avdevice-62.dll", "ffmpeg.exe", "ffprobe.exe"]:
+        shutil.copy2(runtime_bin / name, fallback / name)
+    for name in ["LICENSE", "README.txt"]:
+        shutil.copy2(runtime_bin.parent / name, fallback / name)
+    shutil.copy2(repo / "LICENSE", directory / "LICENSE")
+    plugin = directory / "gridthumb.yazi"
+    plugin.mkdir()
+    shutil.copy2(repo / "gridthumb.yazi/main.lua", plugin / "main.lua")
+    shutil.copy2(repo / "docs/windows-zip.md", directory / "README.md")
+
+
+def write_zip(directory, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        archive = Path(temp) / destination.name
+        with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as output:
+            for path in sorted(directory.rglob("*")):
+                if path.is_file() and path.name != "INCOMPLETE":
+                    output.write(path, path.relative_to(directory))
+        archive.rename(destination)
 
 
 def main():
@@ -144,6 +175,8 @@ def main():
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--runtime-dir", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--release-zip", type=Path,
+                        help="Also bundle the Yazi plugin and full fallback tools from the shared SDK's bin directory")
     parser.add_argument("--build-root", type=Path, default=Path("target/preview-ffmpeg"))
     parser.add_argument("--bash", type=Path, default=Path("C:/Program Files/Git/usr/bin/bash.exe"))
     parser.add_argument("--mingw-bin", type=Path, default=Path("D:/Scoop/apps/mingw/current/bin"))
@@ -155,6 +188,10 @@ def main():
         setattr(args, name, getattr(args, name).resolve())
     if args.output_dir.exists():
         raise FileExistsError("Output directory must be new")
+    if args.release_zip:
+        args.release_zip = args.release_zip.resolve()
+        if args.release_zip.exists() or args.release_zip.is_relative_to(args.output_dir):
+            raise ValueError("Choose a new ZIP path outside the staging directory")
     original = inspect(args.runtime_dir)
     if args.filter_dll:
         library, inputs = args.filter_dll.resolve(), {"prebuilt_filter": str(args.filter_dll.resolve())}
@@ -166,7 +203,8 @@ def main():
     incomplete = args.output_dir / "INCOMPLETE"
     incomplete.write_text("Runtime validation has not completed.\n")
     for source in args.runtime_dir.glob("*.dll"):
-        shutil.copy2(source, args.output_dir / source.name)
+        if not args.release_zip or source.name.lower() in (*LIBRARIES, "swresample-6.dll"):
+            shutil.copy2(source, args.output_dir / source.name)
     shutil.copy2(library, args.output_dir / "avfilter-11.dll")
     shutil.copy2(args.exe, args.output_dir / "gridthumb.exe")
     actual = inspect(args.output_dir)
@@ -176,15 +214,20 @@ def main():
         if filename != "avfilter-11.dll" and actual[filename] != original[filename]:
             raise RuntimeError(f"Unexpected core-library change: {filename}")
     output = subprocess.check_output([str(args.output_dir / "gridthumb.exe"), "--version"], text=True).strip()
+    if args.release_zip:
+        add_release_files(args.runtime_dir, args.output_dir)
     manifest = {"gridthumb_version": output, "ffmpeg_source": SOURCE_URL, "ffmpeg_source_sha256": SOURCE_SHA256,
                 "build_inputs": inputs, "runtime": actual,
-                "files": {p.name: {"sha256": digest(p), "bytes": p.stat().st_size}
-                          for p in args.output_dir.iterdir() if p.suffix in (".exe", ".dll")}}
+                "files": {p.relative_to(args.output_dir).as_posix(): {"sha256": digest(p), "bytes": p.stat().st_size}
+                          for p in sorted(args.output_dir.rglob("*")) if p.suffix in (".exe", ".dll", ".lua")}}
     (args.output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     (args.output_dir / "FFMPEG-SOURCE.txt").write_text(
         f"FFmpeg {VERSION}: {SOURCE_URL}\nSHA-256: {SOURCE_SHA256}\n"
         "Minimal avfilter: LGPL-2.1-or-later. Other DLLs retain their supplied build/licenses.\n"
         "Build flags and library configuration are recorded in manifest.json.\n")
+    if args.release_zip:
+        write_zip(args.output_dir, args.release_zip)
+        print(f"Windows native ZIP: {args.release_zip}")
     incomplete.unlink()
     print(f"Validated runtime: {args.output_dir}")
     print(f"avfilter: {(args.runtime_dir / 'avfilter-11.dll').stat().st_size} -> {library.stat().st_size} bytes")

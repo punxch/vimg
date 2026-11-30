@@ -29,7 +29,7 @@ impl Probe {
 
         // Keep feature-off builds and inputs unsupported by the linked libav
         // usable with the user's ffprobe, without publishing partial metadata.
-        let output = Command::new("ffprobe")
+        let output = Command::new(crate::ffmpeg_tools::executable("ffprobe"))
             .args([
                 "-v", "quiet", "-select_streams", "v", "-show_entries",
                 "format=duration:stream=codec_name,codec_type,width,height,time_base:stream_disposition=attached_pic",

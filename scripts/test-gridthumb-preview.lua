@@ -40,7 +40,7 @@ Command = function(name)
     function command:status() image = true; return {success=true,code=0} end
     return command
 end
-local plugin = dofile("gridthumb.yazi/main.lua")
+local plugin = dofile(arg[1] or "gridthumb.yazi/main.lua")
 local probes = 0
 plugin.list_preview_meta = function() probes = probes+1; return original end
 local job = { file = {url="a video.mkv"}, skip=0 }
@@ -88,3 +88,23 @@ original.preview_written = false
 assert(plugin:preload(job) == false and #calls == 1)
 assert(events[1][1] == "peek" and events[1][2][1] == 90 and events[1][2].upper_bound)
 print("gridthumb combined preview: native, metadata reuse, cached image, fallbacks, capability cache, upper-bound passed")
+
+-- Stand in for Yazi's filesystem and command recorder while exercising the
+-- shipped plugin's actual static extraction and metadata fallback entries.
+reset()
+job.skip = 0
+ps.sub, ps.sub_remote = function() end, function() end
+local executable = arg[2] or "D:/Tools/Gridthumb test/gridthumb.exe"
+local parent = executable:match("^(.*[/\\])[^/\\]+$")
+local ffmpeg, ffprobe = parent .. "fallback/ffmpeg.exe", parent .. "fallback/ffprobe.exe"
+local stat = fs.cha
+fs.cha = function(path)
+    if path == ffmpeg or path == ffprobe then return {len=123} end
+    return stat(path)
+end
+plugin.setup(state, {gridthumb=executable})
+original.preview_written = false
+assert(plugin:preload(job) and calls[#calls].name == ffmpeg)
+assert(plugin.list_meta(job.file.url, "format=duration") and calls[#calls].name == ffprobe)
+fs.cha = stat
+assert(plugin.list_meta(job.file.url, "format=duration") and calls[#calls].name == "ffprobe")

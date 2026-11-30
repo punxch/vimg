@@ -857,7 +857,7 @@ fn spawn_attempt_encoder(
     is_jpg: bool,
     is_webp: bool,
 ) -> anyhow::Result<Child> {
-    let mut command = Command::new("ffmpeg");
+    let mut command = Command::new(crate::ffmpeg_tools::executable("ffmpeg"));
     if is_jpg {
         command
             .arg2("-f", "rawvideo")

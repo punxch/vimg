@@ -93,7 +93,7 @@ impl Extract {
             ..
         } = self;
 
-        let video_duration_s = ffprobe::ffprobe(video)?
+        let video_duration_s = crate::process::probe_file(video)?
             .format
             .duration
             .context("invalid video duration")?
@@ -176,7 +176,7 @@ impl Extract {
         };
         out.push(out_template.to_string());
 
-        let out = Command::new("ffmpeg")
+        let out = Command::new(crate::ffmpeg_tools::executable("ffmpeg"))
             .arg2("-ss", start_s)
             .arg2("-t", capture_time.seconds)
             .arg2("-i", video)
@@ -309,7 +309,7 @@ impl Extract {
         let frame_size = (width * height * 3) as usize;
 
         let run_ffmpeg = |use_cuda: bool| -> anyhow::Result<()> {
-            let mut cmd = Command::new("ffmpeg");
+            let mut cmd = Command::new(crate::ffmpeg_tools::executable("ffmpeg"));
             if authority {
                 cmd.arg("-copyts");
             }
