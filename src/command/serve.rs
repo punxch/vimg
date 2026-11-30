@@ -377,7 +377,9 @@ impl Scheduler {
                 }
             }
         }
-        state.active.insert(job.cache.clone(), Arc::default());
+        state
+            .active
+            .insert(job.cache.clone(), Arc::new(PreviewRun::for_service()));
         job
     }
 
@@ -1193,7 +1195,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn only_the_last_withdrawal_interrupts_a_waiting_encoder() {
-        for keep_batch in [false, true] {
+        for remaining in [None, Some("batch"), Some("2")] {
             let scheduler = Scheduler {
                 state: Mutex::default(),
                 ready: Condvar::new(),
@@ -1204,7 +1206,7 @@ mod tests {
                 scheduler.submit_inner(request.clone(), true);
             }
             let active = scheduler.next();
-            if keep_batch {
+            if remaining == Some("batch") {
                 request.yazi_id = Some("batch".into());
                 scheduler.submit(request);
             }
@@ -1216,17 +1218,19 @@ mod tests {
                     run.with_waiting_encoder(|| {
                         scheduler.cancel_preview("1", &active.cache, None);
                         assert!(!run.is_cancelled());
-                        scheduler.cancel_preview("2", &active.cache, None);
+                        if remaining != Some("2") {
+                            scheduler.cancel_preview("2", &active.cache, None);
+                        }
                     })
                 },
                 || {
-                    assert!(keep_batch, "cancelled encoder must not publish");
+                    assert!(remaining.is_some(), "cancelled encoder must not publish");
                     Ok(())
                 },
             );
-            if keep_batch {
+            if let Some(subscriber) = remaining {
                 assert_eq!(result.outcome, ServiceJobOutcome::Published);
-                assert_eq!(result.subscribers, ["batch"]);
+                assert_eq!(result.subscribers, [subscriber]);
             } else {
                 assert_eq!(result.outcome, ServiceJobOutcome::Cancelled);
                 assert!(result.subscribers.is_empty());

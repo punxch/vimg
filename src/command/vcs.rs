@@ -90,10 +90,11 @@ pub struct Vcs {
 
 /// Publication and cancellation compete for a single transition. Once the
 /// completed AVIF is being installed, its manifest must also be finalized.
-#[derive(Default)]
 pub(super) struct PreviewRun {
     phase: AtomicU8,
-    interrupts: Mutex<PreviewInterrupts>,
+    interrupts: Option<Mutex<PreviewInterrupts>>,
+    #[cfg(all(test, windows))]
+    before_encoder_lock: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -120,10 +121,26 @@ impl PreviewRun {
     const CANCELLED: u8 = 1;
     const PUBLISHING: u8 = 2;
 
+    fn standalone() -> Self {
+        Self {
+            phase: AtomicU8::new(Self::RENDERING),
+            interrupts: None,
+            #[cfg(all(test, windows))]
+            before_encoder_lock: None,
+        }
+    }
+
+    pub(super) fn for_service() -> Self {
+        Self {
+            interrupts: Some(Mutex::default()),
+            ..Self::standalone()
+        }
+    }
+
     // Claim cancellation under the queue lock. The caller interrupts the
     // selected attempt after releasing that lock.
     pub(super) fn cancel(&self) -> Option<PreviewInterrupts> {
-        let mut interrupts = self.interrupts.lock().unwrap();
+        let mut interrupts = self.interrupts.as_ref()?.lock().unwrap();
         self.phase
             .compare_exchange(
                 Self::RENDERING,
@@ -139,26 +156,42 @@ impl PreviewRun {
         &self,
         handle: Option<Arc<dyn command::CaptureInterrupt>>,
     ) -> anyhow::Result<()> {
-        let mut interrupts = self.interrupts.lock().unwrap();
-        self.checkpoint()?;
-        interrupts.capture = handle.as_ref().map(Arc::downgrade);
+        if let Some(registry) = &self.interrupts {
+            let mut interrupts = registry.lock().unwrap();
+            self.checkpoint()?;
+            interrupts.capture = handle.as_ref().map(Arc::downgrade);
+        }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn lock_encoder_registration<'a>(
+        &self,
+        registry: &'a Mutex<PreviewInterrupts>,
+    ) -> std::sync::MutexGuard<'a, PreviewInterrupts> {
+        #[cfg(test)]
+        if let Some(before_lock) = &self.before_encoder_lock {
+            before_lock();
+        }
+        registry.lock().unwrap()
     }
 
     fn wait_for_encoder(&self, child: &mut Child) -> anyhow::Result<std::process::ExitStatus> {
         #[cfg(windows)]
-        {
+        if let Some(registry) = &self.interrupts {
             use std::os::windows::io::AsHandle;
-            let mut interrupts = self.interrupts.lock().unwrap();
-            self.checkpoint()?;
-            // Register before waiting so a concurrent withdrawal either rejects
-            // registration or receives this exact process handle.
-            interrupts.waiting_encoder = Some(child.as_handle().try_clone_to_owned()?);
+            {
+                let mut interrupts = self.lock_encoder_registration(registry);
+                self.checkpoint()?;
+                // Register before waiting so a concurrent withdrawal either rejects
+                // registration or receives this exact process handle.
+                interrupts.waiting_encoder = Some(child.as_handle().try_clone_to_owned()?);
+            }
+            let status = child.wait();
+            registry.lock().unwrap().waiting_encoder.take();
+            return Ok(status?);
         }
-        let status = child.wait();
-        #[cfg(windows)]
-        self.interrupts.lock().unwrap().waiting_encoder.take();
-        Ok(status?)
+        Ok(child.wait()?)
     }
 
     pub(super) fn is_cancelled(&self) -> bool {
@@ -185,7 +218,7 @@ impl PreviewRun {
 
 impl Vcs {
     pub fn run(self) -> anyhow::Result<()> {
-        self.run_with_control(&PreviewRun::default())
+        self.run_with_control(&PreviewRun::standalone())
     }
 
     pub(super) fn run_with_control(mut self, control: &PreviewRun) -> anyhow::Result<()> {
@@ -1149,7 +1182,7 @@ mod tests {
             assert!(output.path.exists());
         }
         encoder
-            .finish("avif", &PreviewRun::default())
+            .finish("avif", &PreviewRun::standalone())
             .map_err(error_message)
             .unwrap();
         assert!(fs::metadata(&output.path).unwrap().len() > 0);
@@ -1242,38 +1275,74 @@ mod tests {
 
     #[test]
     fn cancellation_and_publication_are_mutually_exclusive() {
-        let cancelled = PreviewRun::default();
+        let cancelled = PreviewRun::for_service();
         cancelled.cancel();
         assert!(cancelled.begin_publication().is_err());
 
-        let publishing = PreviewRun::default();
+        let publishing = PreviewRun::for_service();
         publishing.begin_publication().unwrap();
         publishing.cancel();
         assert!(!publishing.is_cancelled());
     }
 
     #[cfg(windows)]
+    fn gated_encoder_child() -> (
+        Child,
+        std::process::ChildStdin,
+        std::os::windows::io::OwnedHandle,
+    ) {
+        use std::os::windows::io::AsHandle;
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/q", "/c", "set /p gate= & exit /b 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let gate = child.stdin.take().unwrap();
+        let observer = child.as_handle().try_clone_to_owned().unwrap();
+        assert!(!process_has_exited(&observer), "gated child must be alive");
+        (child, gate, observer)
+    }
+
+    #[cfg(windows)]
+    fn process_has_exited(handle: &std::os::windows::io::OwnedHandle) -> bool {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+        }
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 258;
+        match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => true,
+            WAIT_TIMEOUT => false,
+            status => panic!("unexpected process wait status {status}"),
+        }
+    }
+
+    #[cfg(windows)]
     impl PreviewRun {
+        fn encoder_is_registered(&self) -> bool {
+            self.interrupts
+                .as_ref()
+                .is_some_and(|registry| registry.lock().unwrap().waiting_encoder.is_some())
+        }
+
         // Exercise the subprocess finish path with a child whose natural exit
         // is gated by the test. The service tests drive real waiter withdrawals.
         pub(in crate::command) fn with_waiting_encoder(
             &self,
             withdraw: impl FnOnce(),
         ) -> anyhow::Result<()> {
-            let mut child = Command::new("cmd.exe")
-                .args(["/d", "/q", "/c", "set /p gate= & exit /b 0"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .spawn()?;
             std::thread::scope(|scope| {
-                let gate = child.stdin.take().unwrap();
+                let (child, gate, observer) = gated_encoder_child();
                 let worker = scope.spawn(move || {
                     GridEncoder::Subprocess(AttemptEncoder::new(child))
                         .finish("avif", self)
                         .is_ok()
                 });
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while self.interrupts.lock().unwrap().waiting_encoder.is_none() {
+                while !self.encoder_is_registered() {
                     assert!(
                         !worker.is_finished() && Instant::now() < deadline,
                         "encoder did not enter wait"
@@ -1290,6 +1359,11 @@ mod tests {
                         );
                         std::thread::sleep(Duration::from_millis(1));
                     }
+                } else {
+                    assert!(
+                        !process_has_exited(&observer),
+                        "shared encoder exited before its gate opened"
+                    );
                 }
                 drop(gate);
                 ensure!(
@@ -1304,8 +1378,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn cancelling_one_run_leaves_another_waiting_encoder_alive() {
-        let first = PreviewRun::default();
-        let second = PreviewRun::default();
+        let first = PreviewRun::for_service();
+        let second = PreviewRun::for_service();
         let result = first.with_waiting_encoder(|| {
             second
                 .with_waiting_encoder(|| first.cancel().unwrap().interrupt())
@@ -1313,24 +1387,77 @@ mod tests {
         });
         assert!(first.is_cancelled() && result.is_err());
         assert!(!second.is_cancelled());
-        assert!(second.interrupts.lock().unwrap().waiting_encoder.is_none());
+        assert!(!second.encoder_is_registered());
     }
 
     #[cfg(windows)]
     #[test]
-    fn cancelled_run_rejects_an_encoder_reaching_wait_late() {
-        let run = PreviewRun::default();
-        run.cancel().unwrap().interrupt();
+    fn standalone_encoder_waits_without_registering_a_handle() {
+        let mut run = PreviewRun::standalone();
+        run.before_encoder_lock = Some(Box::new(|| panic!("standalone encoder tried to register")));
         let child = Command::new("cmd.exe")
             .args(["/d", "/c", "exit 0"])
             .spawn()
             .unwrap();
         let mut encoder = AttemptEncoder::new(child);
-        assert_eq!(
-            encoder.finish("avif", &run).unwrap_err().to_string(),
-            "preview cancelled"
-        );
-        assert!(run.interrupts.lock().unwrap().waiting_encoder.is_none());
+        encoder.finish("avif", &run).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn assert_rejected_encoder_is_reaped(run: &PreviewRun, during_finish: impl FnOnce()) {
+        use std::sync::mpsc;
+
+        std::thread::scope(|scope| {
+            let (child, gate, observer) = gated_encoder_child();
+            let (done, completion) = mpsc::channel();
+            scope.spawn(move || {
+                let mut encoder = AttemptEncoder::new(child);
+                let result = encoder.finish("avif", run);
+                drop(encoder);
+                // Check at cleanup return while the child's natural exit is gated.
+                let _ = done.send((result, process_has_exited(&observer)));
+            });
+            during_finish();
+            let (result, exited) = completion
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cancelled worker remained blocked with the child's gate closed");
+            assert_eq!(result.unwrap_err().to_string(), "preview cancelled");
+            assert!(exited, "encoder cleanup returned before the process exited");
+            drop(gate);
+        });
+        assert!(!run.encoder_is_registered());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_run_reaps_an_encoder_reaching_wait_late() {
+        let run = PreviewRun::for_service();
+        run.cancel().unwrap().interrupt();
+        assert_rejected_encoder_is_reaped(&run, || {});
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn withdrawal_wins_while_encoder_registration_is_acquiring_the_lock() {
+        use std::sync::mpsc;
+
+        let mut run = PreviewRun::for_service();
+        let (arrived, at_lock) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let resumed = Mutex::new(resumed);
+        run.before_encoder_lock = Some(Box::new(move || {
+            arrived.send(()).unwrap();
+            resumed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+        assert_rejected_encoder_is_reaped(&run, || {
+            at_lock.recv_timeout(Duration::from_secs(5)).unwrap();
+            run.cancel().unwrap().interrupt();
+            resume.send(()).unwrap();
+        });
     }
 
     #[test]
@@ -1343,7 +1470,7 @@ mod tests {
             }
         }
 
-        let run = PreviewRun::default();
+        let run = PreviewRun::for_service();
         let old = Arc::new(Interrupt::default());
         let current = Arc::new(Interrupt::default());
         run.attach_capture(Some(old.clone())).unwrap();
