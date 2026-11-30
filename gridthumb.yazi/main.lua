@@ -69,7 +69,7 @@ local finish_still = ya.sync(function(state, token)
 	state.still = nil
 	local tab = active_tab()
 	local hovered = tab.current.hovered
-	return hovered and tostring(hovered.url) == s.file and tab.preview.skip == s.skip
+	return hovered and tostring(hovered.url) == s.file and tab.preview.skip == s.skip, s.completed
 end)
 
 local clamp_still = ya.sync(function(state, token, limit)
@@ -81,7 +81,10 @@ end)
 
 local function peek_when_ready(state, hovered)
 	local s = state.still
-	if s and s.file == tostring(hovered.url) and s.skip == active_tab().preview.skip then return end
+	if s and s.file == tostring(hovered.url) and s.skip == active_tab().preview.skip then
+		s.completed = true
+		return
+	end
 	ya.emit("peek", { only_if = hovered.url, force = true })
 end
 
@@ -118,10 +121,8 @@ local function publish_current_request(state, request)
 	request.session = state.delivery_session
 	state.delivery = { request = request, answered = false, deadline = now_seconds() + 0.5 }
 	ps.pub_to(0, "vimg-gridthumb-deliver", request)
-	if not state.watching then
-		state.watching = true
-		ya.emit("plugin", { "gridthumb", "watch" })
-	end
+	state.watch_token = (state.watch_token or 0) + 1
+	ya.emit("plugin", { "gridthumb", "watch " .. state.watch_token })
 end
 
 local publish_avif_request = ya.sync(function(state, request)
@@ -139,17 +140,15 @@ end)
 
 -- After acceptance, a slow capture keeps its place. Querying the same request
 -- returns its current receipt; renegotiate only when that service stops replying.
-local watch_delivery = ya.sync(function(state)
+local watch_delivery = ya.sync(function(state, token)
+	if token ~= state.watch_token then return false end
 	cancel_stale_preview(state)
 	local delivery = state.delivery
-	if not delivery then
-		state.watching = false
-		return false
-	end
+	if not delivery then return false end
 	local now = now_seconds()
 	if now < delivery.deadline then return true end
 	if not delivery.answered then
-		state.delivery_session, state.delivery, state.watching = nil, nil, false
+		state.delivery_session, state.delivery = nil, nil
 		discover_service(state, delivery.request)
 		return false
 	end
@@ -361,7 +360,8 @@ function M:entry(job)
 	if job.args[1] == "start" then
 		return self:start_service(tonumber(job.args[2]))
 	elseif job.args[1] == "watch" then
-		repeat ya.sleep(0.5) until not watch_delivery()
+		local token = tonumber(job.args[2])
+		repeat ya.sleep(0.5) until not watch_delivery(token)
 		return
 	elseif job.args[1] ~= "refresh" then
 		return
@@ -423,10 +423,11 @@ function M:peek(job)
 	local ready = self:generate_avif(job, cache_avif)
 	if token then
 		if hold and not err then ya.sleep(0.300) end
-		if not finish_still(token) then return end
-		-- A ready notification during the hold was deliberately deferred.
-		if ready then
-			-- Another window may have invalidated the cache with F5.
+		local current, completed = finish_still(token)
+		if not current then return end
+		-- After a deferred completion, another window's F5 may have removed
+		-- the grid. Rejoin that render, just as for a previously cached grid.
+		if ready or completed then
 			ready = self:generate_avif(job, cache_avif)
 		else
 			ready = avif_is_current(job.file.url, cache_avif)

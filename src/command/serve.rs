@@ -91,9 +91,9 @@ struct Job {
     source: Option<SourceDescriptor>,
     media: Option<command::MediaDescriptor>,
     yazi_id: Option<String>,
-    refresh: bool,
-    // Refreshes satisfied by this capture, used to recover a published F5 after restart.
-    refresh_ids: Option<HashMap<String, u64>>,
+    // An unnumbered F5 always renders, even if all numbered F5s have receipts.
+    force_refresh: bool,
+    refresh_ids: HashMap<String, u64>,
 }
 
 impl Job {
@@ -165,9 +165,13 @@ impl Job {
                 .get("yazi_id")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
-            refresh_ids: None,
-            refresh: value.get("refresh").and_then(serde_json::Value::as_bool) == Some(true),
+            refresh_ids: HashMap::new(),
+            force_refresh: value.get("refresh").and_then(serde_json::Value::as_bool) == Some(true),
         })
+    }
+
+    fn is_refresh(&self) -> bool {
+        self.force_refresh || !self.refresh_ids.is_empty()
     }
 
     fn file_name(&self) -> &str {
@@ -256,19 +260,32 @@ impl Scheduler {
         (self.enqueue_or_share(state, job, latest), interrupt)
     }
 
-    fn enqueue_or_share(&self, state: &mut QueueState, job: Job, latest: bool) -> SubmitResult {
+    fn enqueue_or_share(&self, state: &mut QueueState, mut job: Job, latest: bool) -> SubmitResult {
         if state.jobs.contains(&job.cache) {
             add_subscriber(state, &job, latest);
-            if let Some(run) = state.active.get(&job.cache) {
-                // Renewed interest must wait for the cancelled writer to leave.
-                // An ordinary request cannot downgrade an already pending refresh.
-                if job.refresh || (run.is_cancelled() && !state.reruns.contains_key(&job.cache)) {
+            if job.is_refresh() {
+                let pending = state
+                    .queued
+                    .iter_mut()
+                    .find(|j| j.cache == job.cache)
+                    .or_else(|| state.reruns.get_mut(&job.cache));
+                if let Some(pending) = pending {
+                    job.force_refresh |= pending.force_refresh;
+                    *pending = job.clone();
+                } else {
+                    // The current writer has already started. Refresh in a successor.
                     state.reruns.insert(job.cache.clone(), job.clone());
                 }
-            } else if job.refresh {
-                if let Some(queued) = state.queued.iter_mut().find(|j| j.cache == job.cache) {
-                    *queued = job.clone();
-                }
+            } else if state
+                .active
+                .get(&job.cache)
+                .is_some_and(|run| run.is_cancelled())
+            {
+                // Renewed interest must wait for cleanup and preserve any pending F5.
+                state
+                    .reruns
+                    .entry(job.cache.clone())
+                    .or_insert_with(|| job.clone());
             }
             if latest {
                 if let Some(index) = state
@@ -340,15 +357,16 @@ impl Scheduler {
         // Taking the newest entry preserves interactive priority. The oldest
         // queued entry is the one replaced at the Admission limit.
         let mut job = state.queued.pop_back().unwrap();
-        if let Some(ids) = &mut job.refresh_ids {
-            // A queued capture can satisfy several clients' F5 requests. Later
-            // refreshes go into a successor and must not appear in this manifest.
+        if job.is_refresh() {
+            // Keep the F5 that queued this render even if the sender has since
+            // reselected it, and include the other clients it will satisfy.
+            // Refreshes admitted after dequeue belong to a successor.
             for (sender, delivery) in &state.deliveries {
                 if delivery.refresh
                     && delivery.status == DeliveryStatus::Accepted
                     && delivery.cache == job.cache
                 {
-                    ids.insert(sender.clone(), delivery.number);
+                    job.refresh_ids.insert(sender.clone(), delivery.number);
                 }
             }
         }
@@ -791,7 +809,7 @@ fn current_manifest(
 fn cache_is_current(job: &Job, backend: command::CaptureBackendPolicy) -> bool {
     // Diagnostic knobs can change the capture profile or intentionally omit
     // work. Neither consume cached results nor promote them to normal runs.
-    if prototype_run() || (job.refresh && job.refresh_ids.is_none()) {
+    if prototype_run() || job.force_refresh {
         return false;
     }
     let check = || -> anyhow::Result<bool> {
@@ -799,11 +817,8 @@ fn cache_is_current(job: &Job, backend: command::CaptureBackendPolicy) -> bool {
         let bytes = fs::read(manifest_path(&job.cache, &source))?;
         let mut stored: serde_json::Value = serde_json::from_slice(&bytes)?;
         let receipts = stored.as_object_mut().and_then(|m| m.remove("refresh_ids"));
-        let refreshed = job.refresh_ids.as_ref().is_none_or(|ids| {
-            receipts.as_ref().is_some_and(|saved| {
-                ids.iter()
-                    .all(|(sender, id)| saved[sender].as_u64() == Some(*id))
-            })
+        let refreshed = job.refresh_ids.iter().all(|(sender, id)| {
+            receipts.as_ref().and_then(|saved| saved[sender].as_u64()) == Some(*id)
         });
         Ok(stored == expected && refreshed)
     };
@@ -817,8 +832,8 @@ fn prototype_run() -> bool {
 
 fn publish_manifest(job: &Job, backend: command::CaptureBackendPolicy) -> anyhow::Result<()> {
     let (source, mut manifest) = current_manifest(job, backend)?;
-    if let Some(ids) = &job.refresh_ids {
-        manifest["refresh_ids"] = serde_json::json!(ids);
+    if !job.refresh_ids.is_empty() {
+        manifest["refresh_ids"] = serde_json::json!(job.refresh_ids);
     }
     let manifest_path = manifest_path(&job.cache, &source);
     let parent = manifest_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1014,8 +1029,8 @@ mod tests {
             source: None,
             media: None,
             yazi_id: None,
-            refresh: false,
-            refresh_ids: None,
+            force_refresh: false,
+            refresh_ids: HashMap::new(),
         }
     }
 
@@ -1111,9 +1126,9 @@ mod tests {
                 assert!(!run.is_cancelled(), "second instance is still waiting");
                 scheduler.cancel_preview("2", &active.cache, None);
                 assert!(run.is_cancelled());
-                request.refresh = true;
+                request.force_refresh = true;
                 scheduler.submit_inner(request.clone(), true);
-                request.refresh = false;
+                request.force_refresh = false;
                 scheduler.submit_inner(request.clone(), true);
                 assert!(run.is_cancelled());
                 assert!(scheduler.state.lock().unwrap().queued.is_empty());
@@ -1124,7 +1139,7 @@ mod tests {
         assert_eq!(result.outcome, ServiceJobOutcome::Cancelled);
         assert!(result.subscribers.is_empty());
         let fresh = scheduler.next();
-        assert!(fresh.refresh);
+        assert!(fresh.is_refresh());
         let result = complete_job(
             &scheduler,
             &fresh,
@@ -1523,7 +1538,7 @@ mod tests {
         assert!(command::Capture::plan(&partial, Some(160), None, false).is_err());
     }
 
-    fn cached_test_job(root: &Path) -> Job {
+    pub(super) fn cached_test_job(root: &Path) -> Job {
         let mut job = job("unused");
         job.file = root.join("video.mkv");
         job.cache = root.join("preview.avif");
@@ -1538,19 +1553,17 @@ mod tests {
         let root = temporary_test_dir("refresh-receipt");
         let mut job = cached_test_job(&root);
         let policy = command::CaptureBackendPolicy::Auto;
-        job.refresh = true;
-        job.refresh_ids = Some(HashMap::from([("first".into(), 7), ("second".into(), 9)]));
+        job.refresh_ids = HashMap::from([("first".into(), 7), ("second".into(), 9)]);
         publish_manifest(&job, policy).unwrap();
-        job.refresh_ids = Some(HashMap::from([("first".into(), 7)]));
+        job.refresh_ids = HashMap::from([("first".into(), 7)]);
         assert!(cache_is_current(&job, policy));
-        job.refresh_ids = Some(HashMap::from([("second".into(), 9)]));
+        job.refresh_ids = HashMap::from([("second".into(), 9)]);
         assert!(cache_is_current(&job, policy));
-        job.refresh_ids = Some(HashMap::from([("other".into(), 7)]));
+        job.refresh_ids = HashMap::from([("other".into(), 7)]);
         assert!(!cache_is_current(&job, policy));
-        job.refresh_ids = Some(HashMap::from([("first".into(), 8)]));
+        job.refresh_ids = HashMap::from([("first".into(), 8)]);
         assert!(!cache_is_current(&job, policy));
-        job.refresh = false;
-        job.refresh_ids = None;
+        job.refresh_ids.clear();
         assert!(cache_is_current(&job, policy));
         fs::remove_dir_all(root).unwrap();
     }
@@ -1595,10 +1608,10 @@ mod tests {
             ready: Condvar::new(),
         };
         scheduler.submit(job.clone());
-        job.refresh = true;
+        job.force_refresh = true;
         assert_eq!(scheduler.submit(job), SubmitResult::Shared);
         let active = scheduler.next();
-        assert!(active.refresh);
+        assert!(active.is_refresh());
         let captured = Cell::new(false);
         let completion = complete_job(
             &scheduler,
@@ -1651,7 +1664,7 @@ mod tests {
             assert!(state.reruns.is_empty());
         }
         let fresh = scheduler.next();
-        assert!(fresh.refresh);
+        assert!(fresh.is_refresh());
         assert_eq!(scheduler.finish(&fresh.cache), ["123"]);
         assert!(scheduler.state.lock().unwrap().jobs.is_empty());
     }
@@ -1666,7 +1679,7 @@ mod tests {
         job.yazi_id = Some("123".into());
         scheduler.submit_inner(job.clone(), true);
         let active = scheduler.next();
-        job.refresh = true;
+        job.force_refresh = true;
         scheduler.submit_inner(job, true);
         scheduler.cancel_preview("123", &active.cache, None);
         assert!(scheduler.finish(&active.cache).is_empty());
@@ -1947,8 +1960,8 @@ mod tests {
                 source: Some(source.clone()),
                 media: Some(media.clone()),
                 yazi_id: None,
-                refresh: false,
-                refresh_ids: None,
+                force_refresh: false,
+                refresh_ids: HashMap::new(),
             })
             .collect();
         for job in &jobs {
@@ -2073,8 +2086,8 @@ mod tests {
                 source: Some(source.clone()),
                 media: Some(media.clone()),
                 yazi_id: None,
-                refresh: false,
-                refresh_ids: None,
+                force_refresh: false,
+                refresh_ids: HashMap::new(),
             };
             scheduler.submit(job.clone());
             let active = scheduler.next();
@@ -2124,7 +2137,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn temporary_test_dir(label: &str) -> PathBuf {
+    pub(super) fn temporary_test_dir(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("gridthumb-{label}-{}", fastrand::u64(..)));
         fs::create_dir(&path).unwrap();
         path

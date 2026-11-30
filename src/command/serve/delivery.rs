@@ -75,12 +75,9 @@ impl Scheduler {
         // the same queue lock, including cache hits and concurrent F5 requests.
         let cache = job.cache.clone();
         job.yazi_id = Some(sender.to_owned());
-        let refresh = job.refresh;
+        let refresh = std::mem::take(&mut job.force_refresh);
         if refresh {
-            job.refresh_ids = Some(std::collections::HashMap::from([(
-                sender.to_owned(),
-                number,
-            )]));
+            job.refresh_ids.insert(sender.to_owned(), number);
         }
         let (result, interrupt) = self.admit(&mut state, job, true);
         let status = if result == SubmitResult::Busy {
@@ -172,59 +169,201 @@ impl Replies {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::serve::QueueState;
-    use std::sync::{Condvar, Mutex};
+    use crate::command::{
+        CaptureBackendPolicy,
+        serve::{
+            QueueState, REQUEST_EVENT, ServiceCompletion, ServiceJobOutcome, complete_job,
+            manifest_path, publish_manifest, source_descriptor, submit_dds_message,
+            tests::{cached_test_job, temporary_test_dir},
+        },
+    };
+    use std::{
+        fs,
+        sync::{Condvar, Mutex},
+    };
+
+    fn new_service() -> Scheduler {
+        Scheduler {
+            state: Mutex::new(QueueState::default()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn request(
+        scheduler: &Scheduler,
+        job: &Job,
+        sender: &str,
+        number: u64,
+        refresh: bool,
+    ) -> String {
+        let body = serde_json::json!({
+            "session":session(), "request_id":number, "file":job.file, "cache":job.cache,
+            "yazi_id":"999", "refresh":refresh
+        });
+        let (tx, rx) = mpsc::sync_channel(1);
+        receive(
+            &format!("{SUBMIT},0,{sender},{body}"),
+            scheduler,
+            &Replies(tx),
+        )
+        .unwrap();
+        let (receiver, event, reply) = rx.try_recv().unwrap();
+        assert_eq!(receiver, sender);
+        assert_eq!(event, RECEIPT);
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["request_id"], number);
+        assert_eq!(reply["session"], session());
+        reply["status"].as_str().unwrap().to_owned()
+    }
+
+    fn complete(scheduler: &Scheduler, job: &Job, renders: &mut usize) -> ServiceCompletion {
+        let policy = CaptureBackendPolicy::Auto;
+        complete_job(
+            scheduler,
+            job,
+            policy,
+            |_, _| {
+                *renders += 1;
+                // Write an AVIF header fixture; receipt persistence uses the real publisher.
+                Ok(fs::write(&job.cache, b"\0\0\0\x18ftypavif")?)
+            },
+            || publish_manifest(job, policy),
+        )
+    }
+
+    fn saved_receipts(job: &Job) -> serde_json::Value {
+        let source = source_descriptor(&fs::metadata(&job.file).unwrap()).unwrap();
+        let bytes = fs::read(manifest_path(&job.cache, &source)).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["refresh_ids"].clone()
+    }
 
     #[test]
     fn retransmission_observes_admission_and_completion_without_repeating_a_refresh() {
-        let scheduler = Scheduler {
-            state: Mutex::new(QueueState::default()),
-            ready: Condvar::new(),
+        let scheduler = new_service();
+        let root = temporary_test_dir("delivery-retry");
+        let fixture = cached_test_job(&root);
+        let send =
+            |sender: &str, number, refresh| request(&scheduler, &fixture, sender, number, refresh);
+        // Older, independent work will run next if retries and cancellation created no jobs.
+        let next_file = Job {
+            cache: root.join("other.avif"),
+            ..fixture.clone()
         };
-        let (tx, rx) = mpsc::sync_channel(1);
-        let replies = Replies(tx);
-        let request = |sender: &str, number, refresh| {
-            let body = serde_json::json!({
-                "session":session(), "request_id":number, "file":"movie", "cache":"grid",
-                "yazi_id":"999", "refresh":refresh
-            });
-            receive(&format!("{SUBMIT},0,{sender},{body}"), &scheduler, &replies).unwrap();
-            let (receiver, event, reply) = rx.try_recv().unwrap();
-            assert_eq!(receiver, sender);
-            assert_eq!(event, RECEIPT);
-            let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
-            assert_eq!(reply["request_id"], number);
-            reply["status"].as_str().unwrap().to_owned()
-        };
-        assert_eq!(request("12", 4, true), "accepted");
+        scheduler.submit(next_file.clone());
+        let mut renders = 0;
+        assert_eq!(send("12", 4, true), "accepted");
+        assert_eq!(send("12", 4, true), "accepted");
         let job = scheduler.next();
-        assert_eq!(request("12", 4, true), "accepted");
-        assert!(scheduler.state.lock().unwrap().reruns.is_empty());
-        assert_eq!(request("34", 4, false), "accepted");
+        assert_eq!(send("12", 4, true), "accepted");
+        assert_eq!(send("34", 4, false), "accepted");
         scheduler.cancel_preview("12", &job.cache, Some(3));
-        let (_, ids) = scheduler.finish_with_status(&job.cache, DeliveryStatus::Ready);
-        assert_eq!(ids.len(), 2);
-        assert_eq!(ids["12"], 4);
-        assert_eq!(ids["34"], 4);
-        assert_eq!(request("12", 4, true), "ready");
-        assert!(scheduler.state.lock().unwrap().queued.is_empty());
-        assert_eq!(request("12", 5, true), "accepted");
-        assert_eq!(request("12", 4, true), "cancelled");
+        let result = complete(&scheduler, &job, &mut renders);
+        assert_eq!(result.outcome, ServiceJobOutcome::Published);
+        assert_eq!(result.delivery_numbers["12"], 4);
+        assert_eq!(result.delivery_numbers["34"], 4);
+        assert_eq!(saved_receipts(&job), serde_json::json!({"12":4}));
+        assert_eq!(send("12", 4, true), "ready");
+        assert_eq!(send("34", 4, false), "ready");
+        assert_eq!(send("12", 5, true), "accepted");
+        assert_eq!(send("12", 4, true), "cancelled");
         scheduler.cancel_preview("12", &job.cache, Some(5));
-        assert_eq!(request("12", 5, true), "cancelled");
-        assert!(scheduler.state.lock().unwrap().queued.is_empty());
+        assert_eq!(send("12", 5, true), "cancelled");
+        assert_eq!(scheduler.next().cache, next_file.cache);
+        assert_eq!(renders, 1);
+        let (tx, rx) = mpsc::sync_channel(1);
         receive(
             &format!("{SUBMIT},0,12,{{\"session\":\"previous-process\"}}"),
             &scheduler,
-            &replies,
+            &Replies(tx),
         )
         .unwrap();
         assert!(rx.try_recv().is_err());
-        assert_eq!(request("12", 6, true), "accepted");
-        assert_eq!(request("34", 5, true), "accepted");
-        let ids = scheduler.next().refresh_ids.unwrap();
-        assert_eq!(ids.len(), 2);
-        assert_eq!(ids["12"], 6);
-        assert_eq!(ids["34"], 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ordinary_reselection_keeps_the_queued_refresh_and_its_receipt() {
+        let service = new_service();
+        let root = temporary_test_dir("refresh-then-peek");
+        let job = cached_test_job(&root);
+        publish_manifest(&job, CaptureBackendPolicy::Auto).unwrap();
+        assert_eq!(request(&service, &job, "12", 4, true), "accepted");
+        assert_eq!(request(&service, &job, "12", 5, false), "accepted");
+
+        let mut renders = 0;
+        let result = complete(&service, &service.next(), &mut renders);
+        assert_eq!(result.outcome, ServiceJobOutcome::Published);
+        assert_eq!(result.delivery_numbers["12"], 5);
+        assert_eq!(saved_receipts(&job), serde_json::json!({"12":4}));
+        assert_eq!(renders, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixed_refreshes_force_one_render_and_remember_numbered_requests_after_restart() {
+        for already_running in [false, true] {
+            for legacy_first in [false, true] {
+                let root = temporary_test_dir("mixed-refresh");
+                let job = cached_test_job(&root);
+                let mut renders = 0;
+                let numbered = |service: &Scheduler| {
+                    assert_eq!(request(service, &job, "12", 6, true), "accepted");
+                    assert_eq!(request(service, &job, "34", 5, true), "accepted");
+                };
+                let legacy = |service: &Scheduler| {
+                    let body = serde_json::json!({"file":job.file,"cache":job.cache,"latest":true,"refresh":true});
+                    submit_dds_message(&format!("{REQUEST_EVENT},0,56,{body}"), service).unwrap();
+                };
+                let initial = new_service();
+                numbered(&initial);
+                assert_eq!(
+                    complete(&initial, &initial.next(), &mut renders).outcome,
+                    ServiceJobOutcome::Published
+                );
+
+                let service = new_service();
+                let active = already_running.then(|| {
+                    assert_eq!(request(&service, &job, "78", 1, false), "accepted");
+                    service.next()
+                });
+                if legacy_first {
+                    legacy(&service);
+                }
+                numbered(&service);
+                if !legacy_first {
+                    legacy(&service);
+                }
+                if let Some(active) = active {
+                    assert_eq!(
+                        complete(&service, &active, &mut renders).outcome,
+                        ServiceJobOutcome::Reused
+                    );
+                }
+                let refreshed = complete(&service, &service.next(), &mut renders);
+                assert_eq!(
+                    refreshed.outcome,
+                    ServiceJobOutcome::Published,
+                    "legacy F5 must render even with matching receipts"
+                );
+                assert!(refreshed.subscribers.iter().any(|id| id == "56"));
+                assert_eq!(refreshed.delivery_numbers["12"], 6);
+                assert_eq!(refreshed.delivery_numbers["34"], 5);
+                assert_eq!(saved_receipts(&job), serde_json::json!({"12":6,"34":5}));
+
+                let restarted = new_service();
+                numbered(&restarted);
+                assert_eq!(
+                    complete(&restarted, &restarted.next(), &mut renders).outcome,
+                    ServiceJobOutcome::Reused
+                );
+                assert_eq!(request(&restarted, &job, "12", 6, true), "ready");
+                assert_eq!(request(&restarted, &job, "34", 5, true), "ready");
+                assert_eq!(
+                    renders, 2,
+                    "one initial render and one mixed-client refresh"
+                );
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
     }
 }

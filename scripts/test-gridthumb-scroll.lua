@@ -14,11 +14,21 @@ ya = {
         return ("v%d-%d"):format(version, job.skip)
     end,
     dbg = function() end,
+    time = function() return elapsed end,
     sleep = function(delay)
         elapsed = elapsed + delay
         if delay > 0 and on_sleep then on_sleep() end
     end,
     emit = function(action, args)
+        if action == "plugin" then
+            local token = args[2]:match("^start (%d+)$")
+            if token then
+                remote["gridthumb-service-ready"] { token = tonumber(token), delivery_session = "scroll-test" }
+            else
+                assert(args[2]:match("^watch %d+$"))
+            end
+            return
+        end
         assert(action == "peek")
         events[#events + 1] = args
     end,
@@ -33,7 +43,9 @@ ps = {
     sub = function(event, fn) subscriptions[event] = fn end,
     sub_remote = function(event, fn) remote[event] = fn end,
     pub_to = function(_, event, body)
-        if event == "vimg-gridthumb-request" then requests[#requests + 1] = body end
+        if event == "vimg-gridthumb-request" or event == "vimg-gridthumb-deliver" then
+            requests[#requests + 1] = body
+        end
     end,
 }
 plugin = dofile(arg[1] or "gridthumb.yazi/main.lua")
@@ -85,6 +97,49 @@ end
 seek(45)
 assert(shown[#shown - 1].path == "v2-45" and shown[#shown].path == "v2-0.avif")
 assert(shown[#shown].time - shown[#shown - 1].time >= 0.300 - 1e-9)
+
+-- A second window refreshes just after this window's first request completed.
+-- Its worker only notifies subscribers, so the held seek must subscribe again.
+local grid = "v2-0.avif"
+local manifest = grid .. ".123-1000.json"
+
+-- While the original render is still pending, the legacy client keeps its
+-- subscription without sending a duplicate on a cold seek.
+files[grid], files[manifest] = nil, nil
+local pending_before = #requests
+seek(35)
+assert(shown[#shown].path == "v2-35" and #requests == pending_before + 1)
+publish()
+
+local function notify_ready(request)
+    remote["gridthumb-avif-ready"] {
+        file = file.url, cache = grid, session = request.session, request_id = request.request_id,
+    }
+end
+for _, negotiate in ipairs({ false, true }) do
+    plugin:setup { auto_start = negotiate }
+    files[grid], files[manifest] = nil, nil
+    local before = #requests
+    on_sleep = function()
+        on_sleep = nil
+        assert(#requests == before + 1)
+        publish()
+        notify_ready(requests[#requests])
+        files[grid], files[manifest] = nil, nil -- the other window's F5
+    end
+    seek(30)
+    assert(shown[#shown].path == "v2-30")
+    local joined = requests[#requests]
+    assert(#requests == before + 2 and joined.cache == grid and not joined.refresh,
+        "the held seek must join the refresh of the shared animation")
+    if negotiate then assert(joined.request_id > requests[before + 1].request_id) end
+    publish()
+    local before_ready = #events
+    notify_ready(joined)
+    assert(#events == before_ready + 1 and events[#events].force and events[#events].only_if == file.url)
+    peek(30)
+    assert(shown[#shown].path == grid)
+end
 
 -- A superseded timer must not repaint a JPEG or an animation over a newer seek.
 on_sleep = function()

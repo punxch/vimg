@@ -113,8 +113,17 @@ local function last_delivery()
         if sent[i][1] == "vimg-gridthumb-deliver" then return sent[i][2] end
     end
 end
+local function watch_job()
+    for i = #events, 1, -1 do
+        local action, args = events[i][1], events[i][2]
+        if action == "plugin" and args[2]:match("^watch") then
+            return { args = { "watch", args[2]:match("^watch (%d+)$") } }, i
+        end
+    end
+    error("no watch task scheduled")
+end
 local function watch()
-    plugin:entry { args = { "watch" } }
+    plugin:entry(watch_job())
 end
 local function answer(req, status, service)
     remote_events["gridthumb-delivery"] { request_id = req.request_id, session = service or req.session, status = status }
@@ -180,4 +189,40 @@ request("b.mkv")
 local current = last_delivery()
 answer(current, "busy")
 assert(not state.delivery and notifications[#notifications].level == "warn")
+
+-- Cancel one sleeping Yazi task, then switch twice. A late wake-up from the
+-- second selection must not consume the current selection's recovery timeout.
+reset()
+alive, session = true, "running"
+request()
+run_start()
+local first_watch, first_event = watch_job()
+local cancelled = coroutine.create(function() plugin:entry(first_watch) end)
+sleep_hook = coroutine.yield
+assert(coroutine.resume(cancelled))
+assert(coroutine.status(cancelled) == "suspended")
+assert(coroutine.close(cancelled))
+sleep_hook = nil
+cx.active.current.hovered = { url = "b.mkv" }
+local_events.hover()
+request("b.mkv")
+local obsolete, second_event = watch_job()
+assert(second_event > first_event, "a cancelled task must not suppress the next selection's watch")
+cx.active.current.hovered = { url = "c.mkv" }
+local_events.hover()
+request("c.mkv", true)
+local current_job, third_event = watch_job()
+assert(third_event > second_event)
+local current_id = last_delivery().request_id
+before = #events
+plugin:entry(obsolete)
+assert(#events == before, "a superseded watch must not rediscover the service")
+plugin:entry(current_job)
+assert(events[#events][2][2]:match("^start "), "current watch must recover a missing reply")
+alive, session = true, "restarted"
+plugin:start_service(state.service_token)
+local retry = last_delivery()
+assert(retry.file == "c.mkv" and retry.request_id == current_id and retry.refresh and retry.session == session)
+answer(retry, "ready")
+assert(events[#events][1] == "peek")
 print("gridthumb delivery: direct admission, retry identity, crash after acceptance, lost completion and withdrawn interest passed")
