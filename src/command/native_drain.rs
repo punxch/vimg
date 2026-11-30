@@ -252,13 +252,18 @@ impl NativeRun {
 pub(super) mod testing {
     use std::{
         cell::RefCell,
-        sync::{Arc, mpsc},
+        collections::HashMap,
+        path::PathBuf,
+        sync::{Arc, LazyLock, Mutex, mpsc},
     };
 
     pub struct Gate {
         pub entered: mpsc::Sender<()>,
         pub release: mpsc::Receiver<()>,
     }
+
+    pub static CACHE_CHECKS: LazyLock<Mutex<HashMap<PathBuf, Gate>>> =
+        LazyLock::new(Mutex::default);
 
     impl Gate {
         pub fn wait(self) {

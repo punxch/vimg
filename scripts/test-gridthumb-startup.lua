@@ -125,8 +125,31 @@ end
 local function watch()
     plugin:entry(watch_job())
 end
-local function answer(req, status, service)
-    remote_events["gridthumb-delivery"] { request_id = req.request_id, session = service or req.session, status = status }
+local function answer(req, status, service, reason)
+    remote_events["gridthumb-delivery"] { request_id = req.request_id, session = service or req.session, status = status, error = reason }
+end
+
+-- The worker may still be sending earlier notifications when the watch retries.
+do
+    reset()
+    alive, session = true, "cleanup"
+    request()
+    run_start()
+    local original = assert(last_delivery())
+    answer(original, "accepted")
+    local sent_at_acceptance = #sent
+    local reason = [[cannot remove D:\preview cache\.video.123.tmp.avif: Access is denied. (os error 5)]]
+    sleep_hook = function()
+        if #sent == sent_at_acceptance then return end
+        local replay = assert(last_delivery())
+        assert(sent[#sent][1] == "vimg-gridthumb-deliver" and replay.request_id == original.request_id)
+        answer(replay, "failed", session, reason)
+    end
+    watch()
+    assert(#sent == sent_at_acceptance + 1 and not state.delivery)
+    assert(#notifications == 1 and notifications[1].level == "error" and notifications[1].content == reason)
+    remote_events["gridthumb-avif-failed"] { session = session, request_id = original.request_id, error = reason }
+    assert(#notifications == 1, "late detailed failure must not notify twice")
 end
 reset()
 alive, session = true, "first"

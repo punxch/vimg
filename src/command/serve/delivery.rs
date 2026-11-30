@@ -2,7 +2,7 @@ use super::{Job, Scheduler, SubmitResult, publish_yazi_event};
 use anyhow::{Context, ensure};
 use std::{
     path::{Path, PathBuf},
-    sync::{OnceLock, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -15,23 +15,36 @@ pub(super) fn session() -> &'static str {
     SESSION.get_or_init(|| format!("{:016x}", fastrand::u64(..)))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum DeliveryStatus {
     Accepted,
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    CheckingCache,
     Ready,
     Busy,
-    Failed,
+    Failed(Arc<str>),
     Cancelled,
 }
 
 impl DeliveryStatus {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
+            #[cfg(all(windows, feature = "in-process-decode"))]
+            Self::CheckingCache => "accepted",
             Self::Ready => "ready",
             Self::Busy => "busy",
-            Self::Failed => "failed",
+            Self::Failed(_) => "failed",
             Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn pending(&self) -> bool {
+        match self {
+            Self::Accepted => true,
+            #[cfg(all(windows, feature = "in-process-decode"))]
+            Self::CheckingCache => true,
+            _ => false,
         }
     }
 }
@@ -55,7 +68,7 @@ impl Delivery {
 
 impl Scheduler {
     fn deliver(&self, mut job: Job, sender: &str, number: u64) -> DeliveryStatus {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_for_admission(Some((sender, number)));
         if let Some(previous) = state.deliveries.get_mut(sender) {
             if number < previous.number
                 || (number == previous.number && job.cache != previous.cache)
@@ -64,12 +77,11 @@ impl Scheduler {
             }
             if number == previous.number {
                 previous.updated = Instant::now();
-                return previous.status;
+                return previous.status.clone();
             }
         }
         state.deliveries.retain(|_, record| {
-            record.status == DeliveryStatus::Accepted
-                || record.updated.elapsed() < Duration::from_secs(300)
+            record.status.pending() || record.updated.elapsed() < Duration::from_secs(300)
         });
         // Admission, idempotency and the worker's completion are ordered by
         // the same queue lock, including cache hits and concurrent F5 requests.
@@ -91,7 +103,7 @@ impl Scheduler {
                 number,
                 refresh,
                 cache,
-                status,
+                status: status.clone(),
                 updated: Instant::now(),
             },
         );
@@ -124,14 +136,13 @@ pub(super) fn receive(line: &str, scheduler: &Scheduler, replies: &Replies) -> a
         .context("missing request id")?;
     let job = Job::from_value(&body).context("invalid preview delivery")?;
     let status = scheduler.deliver(job, sender, number);
-    replies.send(
-        sender,
-        RECEIPT,
-        serde_json::json!({
-            "session": session(), "request_id": number, "status": status.name()
-        })
-        .to_string(),
-    )
+    let mut receipt = serde_json::json!({
+        "session": session(), "request_id": number, "status": status.name()
+    });
+    if let DeliveryStatus::Failed(error) = status {
+        receipt["error"] = error.as_ref().into();
+    }
+    replies.send(sender, RECEIPT, receipt.to_string())
 }
 
 // A slow ya pub-to cannot stall admission or cancellation on the ya sub pipe.
@@ -198,6 +209,19 @@ mod tests {
         number: u64,
         refresh: bool,
     ) -> String {
+        receipt(scheduler, job, sender, number, refresh)["status"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn receipt(
+        scheduler: &Scheduler,
+        job: &Job,
+        sender: &str,
+        number: u64,
+        refresh: bool,
+    ) -> serde_json::Value {
         let body = serde_json::json!({
             "session":session(), "request_id":number, "file":job.file, "cache":job.cache,
             "yazi_id":"999", "refresh":refresh
@@ -215,7 +239,7 @@ mod tests {
         let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(reply["request_id"], number);
         assert_eq!(reply["session"], session());
-        reply["status"].as_str().unwrap().to_owned()
+        reply
     }
 
     fn complete(scheduler: &Scheduler, job: &Job, renders: &mut usize) -> ServiceCompletion {

@@ -932,10 +932,19 @@ fn run_vcs_attempt<'run>(
     let plan = stream.plan();
     let (grid_w, grid_h) = plan.grid_dimensions(vcs.columns);
     let nonce = fastrand::u64(..);
-    let temp_output = TempOutputCleanup::new(context.out_parent.join(format!(
+    let temporary = context.out_parent.join(format!(
         ".{}.{nonce}.tmp.{}",
         context.file_prefix, context.suffix
-    )));
+    ));
+    // A background cleanup error may be read by a client with a different
+    // working directory. Resolve the temporary before the encoder creates it.
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    let temporary = if context.control.native.is_some() && !temporary.is_absolute() {
+        std::path::absolute(temporary).map_err(|e| command::CaptureAttemptError::fatal(e.into()))?
+    } else {
+        temporary
+    };
+    let temp_output = TempOutputCleanup::new(temporary);
     #[cfg(all(windows, feature = "in-process-decode"))]
     let mut temp_output = temp_output;
     context.spinner.set_message(format!(

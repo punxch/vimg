@@ -189,7 +189,7 @@ struct QueueState {
     #[cfg(all(windows, feature = "in-process-decode"))]
     native_drain: Option<NativeService>,
     #[cfg(all(windows, feature = "in-process-decode"))]
-    notifications: VecDeque<(Job, ServiceCompletion)>,
+    cleanup_waiters: VecDeque<CleanupWaiters>,
     deliveries: HashMap<String, Delivery>,
     jobs: HashSet<PathBuf>,
     // Legacy/batch requests remain subscribed until completion. Interactive
@@ -205,7 +205,6 @@ struct QueueState {
 #[cfg(all(windows, feature = "in-process-decode"))]
 struct NativeService {
     drain: Arc<NativeDrain>,
-    policy: command::CaptureBackendPolicy,
     // Only a fresh admission after removal replaces this cell. A worker
     // waking from an earlier wait keeps the original terminal result.
     failure: Arc<std::sync::OnceLock<CleanupFailure>>,
@@ -223,7 +222,52 @@ struct ActiveJob {
 enum ServiceTask {
     Process(Job),
     #[cfg(all(windows, feature = "in-process-decode"))]
-    Notify(Job, ServiceCompletion),
+    CheckCleanup(CleanupWaiters),
+}
+
+#[cfg(all(windows, feature = "in-process-decode"))]
+struct CleanupWaiters {
+    job: Job,
+    error: Arc<str>,
+    check_cache: bool,
+    subscribers: Vec<String>,
+    delivery_numbers: HashMap<String, u64>,
+}
+
+#[cfg(all(windows, feature = "in-process-decode"))]
+impl CleanupWaiters {
+    fn resolve(
+        self,
+        scheduler: &Scheduler,
+        policy: command::CaptureBackendPolicy,
+    ) -> (Job, ServiceCompletion) {
+        let outcome = if self.check_cache && cache_is_current(&self.job, policy) {
+            ServiceJobOutcome::Reused
+        } else {
+            ServiceJobOutcome::Failed(self.error.to_string())
+        };
+        if self.check_cache {
+            let status = outcome.delivery_status();
+            let mut state = scheduler.state.lock().unwrap();
+            for (id, number) in &self.delivery_numbers {
+                if let Some(record) = state.deliveries.get_mut(id)
+                    && record.number == *number
+                    && record.cache == self.job.cache
+                    && record.status == DeliveryStatus::CheckingCache
+                {
+                    record.finish(status.clone());
+                }
+            }
+        }
+        (
+            self.job,
+            ServiceCompletion {
+                outcome,
+                subscribers: self.subscribers,
+                delivery_numbers: self.delivery_numbers,
+            },
+        )
+    }
 }
 
 struct Scheduler {
@@ -252,10 +296,7 @@ impl SubmitResult {
 
 impl Scheduler {
     #[cfg(all(windows, feature = "in-process-decode"))]
-    fn enable_native_drain(
-        self: &Arc<Self>,
-        policy: command::CaptureBackendPolicy,
-    ) -> std::io::Result<()> {
+    fn enable_native_drain(self: &Arc<Self>) -> std::io::Result<()> {
         let scheduler = Arc::downgrade(self);
         let drain = NativeDrain::start(move |cache, fault| {
             if let Some(scheduler) = scheduler.upgrade() {
@@ -269,14 +310,13 @@ impl Scheduler {
                         .failure
                         .set(fault.clone())
                         .unwrap();
-                    state.finish_cleanup_waiters(&fault, policy);
+                    state.freeze_cleanup_waiters(&fault);
                 }
                 scheduler.ready.notify_one();
             }
         })?;
         self.state.lock().unwrap().native_drain = Some(NativeService {
             drain,
-            policy,
             failure: Arc::default(),
         });
         Ok(())
@@ -287,7 +327,7 @@ impl Scheduler {
     }
 
     fn submit_inner(&self, job: Job, latest: bool) -> SubmitResult {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_for_admission(None);
         // A legacy interactive client may reuse a previously negotiated DDS ID.
         if latest && let Some(sender) = &job.yazi_id {
             state.deliveries.remove(sender);
@@ -306,18 +346,6 @@ impl Scheduler {
         job: Job,
         latest: bool,
     ) -> (SubmitResult, Option<PreviewInterrupts>) {
-        #[cfg(all(windows, feature = "in-process-decode"))]
-        if let Some(native) = &mut state.native_drain
-            && native
-                .failure
-                .get()
-                .is_some_and(CleanupFailure::temporary_removed)
-        {
-            let policy = native.policy;
-            let previous = std::mem::take(&mut native.failure);
-            state.finish_cleanup_waiters(previous.get().unwrap(), policy);
-            self.ready.notify_one();
-        }
         let interrupt = if latest
             && let Some(id) = &job.yazi_id
             && state
@@ -331,6 +359,34 @@ impl Scheduler {
             None
         };
         (self.enqueue_or_share(state, job, latest), interrupt)
+    }
+
+    fn lock_for_admission(
+        &self,
+        _request: Option<(&str, u64)>,
+    ) -> std::sync::MutexGuard<'_, QueueState> {
+        let state = self.state.lock().unwrap();
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if let Some(native) = &state.native_drain
+            && native.failure.get().is_some()
+            && _request.is_none_or(|(id, n)| state.deliveries.get(id).is_none_or(|d| n > d.number))
+        {
+            let generation = Arc::clone(&native.failure);
+            drop(state);
+            let fault = generation.get().unwrap();
+            let removed = fault.temporary_removed();
+            let mut state = self.state.lock().unwrap();
+            if removed
+                && let Some(native) = &mut state.native_drain
+                && Arc::ptr_eq(&generation, &native.failure)
+            {
+                native.failure = Arc::default();
+                state.freeze_cleanup_waiters(fault);
+                self.ready.notify_one();
+            }
+            return state;
+        }
+        state
     }
 
     fn enqueue_or_share(&self, state: &mut QueueState, mut job: Job, latest: bool) -> SubmitResult {
@@ -430,7 +486,11 @@ impl Scheduler {
             return;
         }
         if let Some(delivery) = delivery
-            && delivery.status != DeliveryStatus::Failed
+            && (delivery.status == DeliveryStatus::Accepted
+                || matches!(
+                    delivery.status,
+                    DeliveryStatus::Ready | DeliveryStatus::Busy
+                ))
         {
             delivery.finish(DeliveryStatus::Cancelled);
         }
@@ -453,8 +513,8 @@ impl Scheduler {
         let mut state = self.state.lock().unwrap();
         loop {
             #[cfg(all(windows, feature = "in-process-decode"))]
-            if let Some((job, completion)) = state.notifications.pop_front() {
-                return ServiceTask::Notify(job, completion);
+            if let Some(waiters) = state.cleanup_waiters.pop_front() {
+                return ServiceTask::CheckCleanup(waiters);
             }
             if !state.queued.is_empty() {
                 break;
@@ -506,7 +566,7 @@ impl Scheduler {
         match self.next_task() {
             ServiceTask::Process(job) => job,
             #[cfg(all(windows, feature = "in-process-decode"))]
-            ServiceTask::Notify(..) => panic!("expected a render job"),
+            ServiceTask::CheckCleanup(..) => panic!("expected a render job"),
         }
     }
     #[cfg(test)]
@@ -563,7 +623,7 @@ impl QueueState {
                 && d.cache == cache
                 && d.status == DeliveryStatus::Accepted
             {
-                d.finish(status);
+                d.finish(status.clone());
                 numbers.insert(id.clone(), d.number);
             }
         }
@@ -571,11 +631,8 @@ impl QueueState {
     }
 
     #[cfg(all(windows, feature = "in-process-decode"))]
-    fn finish_cleanup_waiters(
-        &mut self,
-        fault: &CleanupFailure,
-        policy: command::CaptureBackendPolicy,
-    ) {
+    fn freeze_cleanup_waiters(&mut self, fault: &CleanupFailure) {
+        let error: Arc<str> = fault.to_string().into();
         let mut pending = std::mem::take(&mut self.queued);
         for (cache, active) in &mut self.active {
             // A queued refresh owns the current subscribers of the active key.
@@ -588,24 +645,21 @@ impl QueueState {
             if !self.active.contains_key(&job.cache) {
                 self.jobs.remove(&job.cache);
             }
-            let (outcome, status) = if job.cache != fault.key && cache_is_current(&job, policy) {
-                (ServiceJobOutcome::Reused, DeliveryStatus::Ready)
+            let check_cache = job.cache != fault.key && !job.force_refresh;
+            let status = if check_cache {
+                DeliveryStatus::CheckingCache
             } else {
-                (
-                    ServiceJobOutcome::Failed(fault.to_string()),
-                    DeliveryStatus::Failed,
-                )
+                DeliveryStatus::Failed(Arc::clone(&error))
             };
             let (subscribers, delivery_numbers) = self.finish_subscribers(&job.cache, status);
             if !subscribers.is_empty() {
-                self.notifications.push_back((
+                self.cleanup_waiters.push_back(CleanupWaiters {
                     job,
-                    ServiceCompletion {
-                        outcome,
-                        subscribers,
-                        delivery_numbers,
-                    },
-                ));
+                    check_cache,
+                    error: Arc::clone(&error),
+                    subscribers,
+                    delivery_numbers,
+                });
             }
         }
     }
@@ -685,7 +739,7 @@ impl Serve {
                 command::CaptureBackendPolicy::Auto | command::CaptureBackendPolicy::Libav
             )
             && std::env::var_os("VIMG_SUBPROCESS_ENCODER").is_none()
-            && let Err(error) = scheduler.enable_native_drain(self.capture_backend)
+            && let Err(error) = scheduler.enable_native_drain()
         {
             eprintln!("[serve] Using synchronous encoder cleanup: {error}");
         }
@@ -844,7 +898,8 @@ fn worker(
         let job = match scheduler.next_task() {
             ServiceTask::Process(job) => job,
             #[cfg(all(windows, feature = "in-process-decode"))]
-            ServiceTask::Notify(job, result) => {
+            ServiceTask::CheckCleanup(waiters) => {
+                let (job, result) = waiters.resolve(&scheduler, capture_backend);
                 notify_yazi(&job, &result, |receiver, event, payload| {
                     publish_yazi_event(&ya, receiver, event, payload)
                 });
@@ -910,6 +965,16 @@ enum ServiceJobOutcome {
     Failed(String),
 }
 
+impl ServiceJobOutcome {
+    fn delivery_status(&self) -> DeliveryStatus {
+        match self {
+            Self::Published | Self::Reused => DeliveryStatus::Ready,
+            Self::Cancelled => DeliveryStatus::Cancelled,
+            Self::Failed(reason) => DeliveryStatus::Failed(reason.as_str().into()),
+        }
+    }
+}
+
 fn complete_job(
     scheduler: &Scheduler,
     job: &Job,
@@ -949,11 +1014,6 @@ fn complete_job(
             }
         }
     };
-    let status = match outcome {
-        ServiceJobOutcome::Published | ServiceJobOutcome::Reused => DeliveryStatus::Ready,
-        ServiceJobOutcome::Cancelled => DeliveryStatus::Cancelled,
-        ServiceJobOutcome::Failed(_) => DeliveryStatus::Failed,
-    };
     #[cfg(all(windows, feature = "in-process-decode"))]
     if outcome == ServiceJobOutcome::Cancelled
         && control
@@ -967,7 +1027,8 @@ fn complete_job(
             delivery_numbers: HashMap::new(),
         };
     }
-    let (subscribers, delivery_numbers) = scheduler.finish_with_status(&job.cache, status);
+    let (subscribers, delivery_numbers) =
+        scheduler.finish_with_status(&job.cache, outcome.delivery_status());
     ServiceCompletion {
         outcome,
         subscribers,
@@ -1047,6 +1108,16 @@ fn cache_is_current(job: &Job, backend: command::CaptureBackendPolicy) -> bool {
         return false;
     }
     let check = || -> anyhow::Result<bool> {
+        #[cfg(all(test, windows, feature = "in-process-decode"))]
+        {
+            let gate = super::native_drain::testing::CACHE_CHECKS
+                .lock()
+                .unwrap()
+                .remove(&job.cache);
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+        }
         let (source, expected) = current_manifest(job, backend)?;
         let bytes = fs::read(manifest_path(&job.cache, &source))?;
         let mut stored: serde_json::Value = serde_json::from_slice(&bytes)?;

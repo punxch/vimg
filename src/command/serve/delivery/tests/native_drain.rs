@@ -50,10 +50,13 @@ struct Service {
 
 impl Service {
     fn new(args: &[&str]) -> Self {
+        Self::in_directory(args, temporary_test_dir("native-drain"))
+    }
+
+    fn in_directory(args: &[&str], root: PathBuf) -> Self {
         let serve = Serve::try_parse_from(args).unwrap();
         let policy = serve.capture_backend;
         let scheduler = serve.scheduler();
-        let root = temporary_test_dir("native-drain");
         fs::write(
             root.join("video.mkv"),
             include_bytes!("../../../../../tests/fixtures/preview-drain.mkv"),
@@ -82,7 +85,8 @@ impl Service {
             loop {
                 let job = match jobs.next_task() {
                     ServiceTask::Process(job) => job,
-                    ServiceTask::Notify(job, result) => {
+                    ServiceTask::CheckCleanup(waiters) => {
+                        let (job, result) = waiters.resolve(&jobs, policy);
                         send(job.cache, result);
                         continue;
                     }
@@ -278,10 +282,13 @@ impl Service {
             notifications,
             [(sender.to_owned(), event.to_owned(), Some(number))]
         );
-        assert_eq!(
-            request(&self.scheduler, job, sender, number, false),
-            receipt
-        );
+        let replay = super::receipt(&self.scheduler, job, sender, number, false);
+        assert_eq!(replay["status"], receipt);
+        if let ServiceJobOutcome::Failed(reason) = &result.outcome {
+            assert_eq!(replay["error"].as_str(), Some(reason.as_str()));
+        } else {
+            assert!(replay.get("error").is_none());
+        }
         let source = source_descriptor(&fs::metadata(&job.file).unwrap()).unwrap();
         assert_eq!(job.cache.is_file(), old_temporary.is_none());
         assert_eq!(
@@ -332,6 +339,16 @@ fn assert_quiet<T>(rx: &mpsc::Receiver<T>) {
         rx.recv_timeout(QUIET),
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
+}
+
+fn while_check_is_paused<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(operation());
+    });
+    result
+        .recv_timeout(TIMEOUT)
+        .expect("DDS operation blocked on the paused cache check")
 }
 
 native_test! {
@@ -533,8 +550,12 @@ native_test! {
 
 native_test! {
     fn removing_the_old_path_between_failed_deliveries_only_allows_a_fresh_request_to_render() {
-        let service = Service::new(&["serve"]);
-        let a = service.job("old.avif");
+        let relative = PathBuf::from(format!("gridthumb-relative-cache-{}", fastrand::u64(..)));
+        let root = std::path::absolute(&relative).unwrap();
+        fs::create_dir(&root).unwrap();
+        let service = Service::in_directory(&["serve"], root);
+        let mut a = service.job("old.avif");
+        a.cache = relative.join("old.avif");
         let b = service.job("next.avif");
         let (old, allow_remove) = service.obstruct_cleanup(&a);
         let (pause, entered, resume) = gate();
@@ -546,6 +567,12 @@ native_test! {
         drop(allow_remove);
         service.delivered(&b, "34", 5, Some(&old));
         entered.recv_timeout(TIMEOUT).unwrap();
+        // A watch receives this terminal receipt before the worker can
+        // publish A's detailed event. Its original DDS key is still relative.
+        let replay = receipt(&service.scheduler, &a, "12", 2, false);
+        assert!(old.is_absolute() && a.cache.is_relative());
+        assert_eq!(replay["status"], "failed");
+        assert!(replay["error"].as_str().unwrap().contains(old.to_str().unwrap()));
         fs::remove_dir_all(&old).unwrap();
 
         let (fresh_started, allow_fresh) = service.pause_before_job(&a);
@@ -561,6 +588,70 @@ native_test! {
         service.cancel(&a, "12", 2);
         assert_eq!(request(&service.scheduler, &a, "12", 2, false), "failed");
         assert_quiet(&service.rendered);
+    }
+}
+
+native_test! {
+    fn slow_cache_checks_at_failure_and_recovery_leave_dds_responsive() {
+        for recovering in [false, true] {
+            let service = Service::new(&["serve"]);
+            let warm = service.job("warm.avif");
+            service.submit(&warm, "56", 1);
+            service.expect_render(&warm);
+            service.delivered(&warm, "56", 1, None);
+            service.discard_finished_windows(&warm);
+
+            let a = service.job("fault.avif");
+            let b = service.job("active.avif");
+            let (old, allow_remove) = service.obstruct_cleanup(&a);
+            service.submit(&a, "12", 2);
+            let (slow_check, checking, finish_check) = gate();
+            testing::CACHE_CHECKS.lock().unwrap().insert(warm.cache.clone(), slow_check);
+            if recovering {
+                drop(allow_remove);
+                service.delivered(&a, "12", 2, Some(&old));
+                let (entered, resume) = service.pause_before_job(&b);
+                service.submit(&b, "34", 1);
+                entered.recv_timeout(TIMEOUT).unwrap();
+                service.submit(&warm, "56", 2);
+                fs::remove_dir_all(&old).unwrap();
+                // This admission freezes the previous generation while the
+                // worker is still occupied. It must not read warm's cache.
+                let scheduler = Arc::clone(&service.scheduler);
+                let fresh = warm.clone();
+                assert_eq!(while_check_is_paused(move || request(&scheduler, &fresh, "56", 3, true)), "accepted");
+                drop(resume);
+            } else {
+                service.submit(&b, "34", 1);
+                service.expect_render(&b);
+                service.window(&b, Window::Opened(0));
+                service.submit(&warm, "56", 2);
+                drop(allow_remove);
+            }
+            checking.recv_timeout(TIMEOUT).unwrap();
+            let scheduler = Arc::clone(&service.scheduler);
+            let transient = service.job("transient.avif");
+            let query = warm.clone();
+            while_check_is_paused(move || {
+                assert_eq!(request(&scheduler, &transient, "78", 9, false), "accepted");
+                let body = serde_json::json!({"cache": transient.cache, "request_id": 9});
+                submit_dds_message(&format!("{CANCEL_EVENT},0,78,{body}"), &scheduler).unwrap();
+                assert_eq!(request(&scheduler, &transient, "78", 9, false), "cancelled");
+                assert_eq!(request(&scheduler, &query, "56", if recovering { 3 } else { 2 }, recovering), "accepted");
+            });
+            drop(finish_check);
+            service.delivered(&b, "34", 1, Some(&old));
+            let reused = service.completion(&warm);
+            assert_eq!(reused.outcome, ServiceJobOutcome::Reused);
+            assert_eq!(reused.delivery_numbers, HashMap::from([("56".into(), 2)]));
+            if recovering {
+                service.expect_render(&warm);
+                service.delivered(&warm, "56", 3, None);
+            } else {
+                service.delivered(&a, "12", 2, Some(&old));
+                assert_eq!(request(&service.scheduler, &warm, "56", 2, false), "ready");
+            }
+        }
     }
 }
 
