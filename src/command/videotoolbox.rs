@@ -504,7 +504,7 @@ fn emit_scheduled_frames(
             .send(Ok(CaptureFrame {
                 capture_index: frame.capture_index,
                 animation_index: frame.animation_index,
-                image,
+                image: Arc::new(image),
             }))
             .context("videotoolbox frame consumer stopped")?;
     }

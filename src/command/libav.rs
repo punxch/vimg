@@ -563,7 +563,7 @@ fn decode_capture(request: DecodeRequest<'_>) -> anyhow::Result<CaptureMetrics> 
     let mut decoded = Video::empty();
     let mut rgb = Video::empty();
     let mut input_frame_index = 0_i64;
-    let mut previous_rgb: Option<RgbImage> = None;
+    let mut previous_rgb = None;
     let mut pending_decoded = None;
     let mut last_duration = None;
     let mut packet_durations = HashMap::new();
@@ -819,7 +819,7 @@ fn receive_frames(
     source_time_base: crate::command::frame_schedule::Rational,
     sender: &FrameSender,
     input_frame_index: &mut i64,
-    previous_rgb: &mut Option<RgbImage>,
+    previous_rgb: &mut Option<Arc<RgbImage>>,
     pending_decoded: &mut Option<PendingDecoded>,
     last_duration: &mut Option<i64>,
     packet_durations: &HashMap<i64, i64>,
@@ -959,7 +959,7 @@ fn emit_scheduled_frames(
     schedule: &mut crate::command::frame_schedule::FrameSchedule,
     source_time_base: crate::command::frame_schedule::Rational,
     sender: &FrameSender,
-    previous_rgb: &mut Option<RgbImage>,
+    previous_rgb: &mut Option<Arc<RgbImage>>,
     selected: &mut Option<Vec<SourceSelection>>,
     proto: &ProtoConfig,
     counters: &mut ProtoCounters,
@@ -1004,17 +1004,15 @@ fn emit_scheduled_frames(
         // of its buffer reference without copying the full-resolution planes.
         .add(&cpu_frame)?;
     receive_scaled_frame(scaler, rgb)?;
-    let current_rgb = copy_rgb(rgb)?;
+    let current_rgb = Arc::new(copy_rgb(rgb)?);
     for frame in scheduled {
-        let image =
-            if frame.input_frame_index == current.input_frame_index {
-                current_rgb.clone()
-            } else {
-                previous_rgb.as_ref().context(
+        let image = if frame.input_frame_index == current.input_frame_index {
+            &current_rgb
+        } else {
+            previous_rgb.as_ref().context(
                 "libav frame schedule selected a previous source frame that was not retained",
             )?
-            .clone()
-            };
+        };
         if let Some(selected) = selected {
             selected.push(SourceSelection {
                 source_pts: frame.source_pts,
@@ -1026,20 +1024,13 @@ fn emit_scheduled_frames(
             });
         }
         if let Some(dump_dir) = &proto.dump_dir {
-            let dump_image = if frame.input_frame_index == current.input_frame_index {
-                &current_rgb
-            } else {
-                previous_rgb.as_ref().context(
-                    "libav frame schedule selected a previous source frame that was not retained",
-                )?
-            };
-            dump_scheduled(dump_dir, frame, dump_image)?;
+            dump_scheduled(dump_dir, frame, image)?;
         }
         sender
             .send(Ok(CaptureFrame {
                 capture_index: frame.capture_index,
                 animation_index: frame.animation_index,
-                image,
+                image: Arc::clone(image),
             }))
             .context("libav frame consumer stopped")?;
     }
@@ -1158,8 +1149,7 @@ mod frame_lifetime_tests {
         assert!(retained.data(0).iter().all(|&value| value == 73));
     }
 
-    #[test]
-    fn replacing_scaled_output_releases_the_previous_buffer() {
+    fn rgb_graph() -> filter::Graph {
         ffmpeg::init().unwrap();
         let mut graph = filter::Graph::new();
         unsafe { (*graph.as_mut_ptr()).nb_threads = 1 };
@@ -1183,6 +1173,59 @@ mod frame_lifetime_tests {
             .parse("format=rgb24")
             .unwrap();
         graph.validate().unwrap();
+        graph
+    }
+
+    #[test]
+    fn repeated_selections_share_rgb_after_the_scaler_advances() {
+        use crate::command::frame_schedule::{FrameSchedule, Rational};
+        let mut graph = rgb_graph();
+        let mut rgb = Video::empty();
+        let mut previous = None;
+        let ticks = Rational::new(1, 20);
+        let mut schedule = FrameSchedule::new(0, ticks, 0, Rational::new(20, 1), 5).unwrap();
+        let (tx, rx) = sync_channel(5);
+        let sender = FrameSender {
+            sender: Some(tx),
+            ready: Arc::default(),
+        };
+        for (index, pts, duration, value) in [(0, 0, 2, 11), (1, 4, 1, 42)] {
+            let mut image = Video::new(ffmpeg::format::Pixel::RGB24, 64, 32);
+            image.data_mut(0).fill(value);
+            image.set_pts(Some(pts));
+            emit_scheduled_frames(
+                PendingDecoded {
+                    image,
+                    pts,
+                    input_frame_index: index,
+                    duration: Some(duration),
+                },
+                duration,
+                &mut graph,
+                &mut rgb,
+                &mut schedule,
+                ticks,
+                &sender,
+                &mut previous,
+                &mut None,
+                &ProtoConfig::default(),
+                &mut ProtoCounters::default(),
+            )
+            .unwrap();
+        }
+        drop(sender);
+        let frames: Vec<_> = rx.into_iter().map(Result::unwrap).collect();
+        assert_eq!(frames.len(), 5);
+        assert!(Arc::ptr_eq(&frames[0].image, &frames[1].image));
+        assert!(Arc::ptr_eq(&frames[0].image, &frames[2].image));
+        assert_eq!(frames[0].image.as_raw()[0], 11);
+        assert_eq!(frames[4].image.as_raw()[0], 42);
+        assert!(Arc::ptr_eq(&frames[4].image, previous.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn replacing_scaled_output_releases_the_previous_buffer() {
+        let mut graph = rgb_graph();
         let mut rgb = Video::new(ffmpeg::format::Pixel::RGB24, 64, 32);
         rgb.data_mut(0).fill(11);
         let previous = retain_frame(&rgb).unwrap();
@@ -1250,7 +1293,7 @@ mod frame_lifetime_tests {
                             .send(Ok(CaptureFrame {
                                 capture_index: index,
                                 animation_index,
-                                image: RgbImage::new(1, 1),
+                                image: Arc::new(RgbImage::new(1, 1)),
                             }))
                             .unwrap();
                         thread::yield_now();

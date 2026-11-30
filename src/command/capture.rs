@@ -9,6 +9,7 @@ use anyhow::{Context, ensure};
 use image::RgbImage;
 use std::{
     fmt,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -608,7 +609,7 @@ pub(crate) struct CaptureStream<'plan> {
 pub(crate) struct CaptureFrame {
     pub(crate) capture_index: usize,
     pub(crate) animation_index: usize,
-    pub(crate) image: RgbImage,
+    pub(crate) image: Arc<RgbImage>,
 }
 
 pub(crate) struct CaptureCompletion {
@@ -662,12 +663,7 @@ struct FfmpegCaptureAttempt {
 
 impl CaptureAttempt for FfmpegCaptureAttempt {
     fn recv(&self) -> anyhow::Result<CaptureFrame> {
-        let frame = self.inner.recv()?;
-        Ok(CaptureFrame {
-            capture_index: frame.capture_index,
-            animation_index: frame.frame_index,
-            image: frame.image,
-        })
+        self.inner.recv()
     }
 
     fn finish(self: Box<Self>) -> anyhow::Result<CaptureCompletion> {
@@ -1510,6 +1506,23 @@ mod tests {
                 .to_string()
                 .contains("only H.264 and HEVC are supported (found vp9)")
         }));
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and the representative Preview input"]
+    fn ffmpeg_eof_padding_shares_the_last_complete_tile() {
+        let mut extract = preview_extract("sample/input.mkv");
+        extract.number = 1;
+        extract.vfilter = Some("trim=end_frame=1".to_owned());
+        let capture = Capture::plan(&extract, Some(160), None, 0).unwrap();
+        let stream = capture.start(CaptureBackendPolicy::Ffmpeg, false).unwrap();
+        let first = stream.recv().unwrap();
+        for index in 1..stream.plan().capture_frames() {
+            let frame = stream.recv().unwrap();
+            assert_eq!(frame.animation_index, index);
+            assert!(Arc::ptr_eq(&first.image, &frame.image));
+        }
+        stream.finish().unwrap();
     }
 
     #[test]

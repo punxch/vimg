@@ -1,6 +1,6 @@
 use crate::{
     command::{
-        CapturePlan, DurationOrPercent, HumanDuration, SourceSelection,
+        CaptureFrame, CapturePlan, DurationOrPercent, HumanDuration, SourceSelection,
         frame_schedule::{CaptureWindow, Rational},
         parse_source_frames, sh_escape,
     },
@@ -288,7 +288,7 @@ impl Extract {
 
     fn capture_pipe_stream(
         capture: PipeCapture,
-        sender: &SyncSender<anyhow::Result<PipeFrame>>,
+        sender: &SyncSender<anyhow::Result<CaptureFrame>>,
         frame_barrier: &FrameBarrier,
         semaphore: &Semaphore,
     ) -> anyhow::Result<()> {
@@ -370,23 +370,22 @@ impl Extract {
             };
             let mut reader = BufReader::new(stdout);
             let mut last_frame = None;
+            let mut eof = false;
             for frame_index in 0..capture_frames as usize {
-                let image = {
+                if !eof {
                     let _permit = semaphore.acquire();
                     let mut raw = vec![0; frame_size];
-                    let image = match reader.read_exact(&mut raw) {
-                        Ok(()) => RgbImage::from_raw(width, height, raw).context(if authority {
-                            "decoding failed: FFmpeg emitted an invalid raw RGB frame"
-                        } else {
-                            "FFmpeg emitted an invalid raw RGB frame"
-                        })?,
-                        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
-                            last_frame.clone().context(if authority {
-                                "decoding failed: FFmpeg produced 0 frames for capture"
-                            } else {
-                                "FFmpeg produced 0 frames for capture"
-                            })?
+                    match reader.read_exact(&mut raw) {
+                        Ok(()) => {
+                            let image =
+                                RgbImage::from_raw(width, height, raw).context(if authority {
+                                    "decoding failed: FFmpeg emitted an invalid raw RGB frame"
+                                } else {
+                                    "FFmpeg emitted an invalid raw RGB frame"
+                                })?;
+                            last_frame = Some(Arc::new(image));
                         }
+                        Err(error) if error.kind() == ErrorKind::UnexpectedEof => eof = true,
                         Err(error) => {
                             return Err(error).context(if authority {
                                 "decoding failed: could not read FFmpeg RGB output"
@@ -394,17 +393,20 @@ impl Extract {
                                 "could not read FFmpeg RGB output"
                             });
                         }
-                    };
-                    image
-                };
-                last_frame = Some(image.clone());
+                    }
+                }
+                let image = last_frame.as_ref().context(if authority {
+                    "decoding failed: FFmpeg produced 0 frames for capture"
+                } else {
+                    "FFmpeg produced 0 frames for capture"
+                })?;
                 if !send_pipe_frame(
                     sender,
                     frame_barrier,
-                    PipeFrame {
+                    CaptureFrame {
                         capture_index,
-                        frame_index,
-                        image,
+                        animation_index: frame_index,
+                        image: Arc::clone(image),
                     },
                 ) {
                     frame_barrier.cancel();
@@ -553,19 +555,13 @@ struct PipeCapture {
     authority_records: Option<AuthorityRecords>,
 }
 
-pub(crate) struct PipeFrame {
-    pub capture_index: usize,
-    pub frame_index: usize,
-    pub image: RgbImage,
-}
-
 pub(crate) struct CaptureAuthority {
     pub capture_index: usize,
     pub frames: Vec<SourceSelection>,
 }
 
 pub(crate) struct PipeExtractStream {
-    receiver: Option<Receiver<anyhow::Result<PipeFrame>>>,
+    receiver: Option<Receiver<anyhow::Result<CaptureFrame>>>,
     workers: Vec<JoinHandle<()>>,
     authority_records: Option<AuthorityRecords>,
 }
@@ -619,7 +615,7 @@ impl FrameBarrier {
 }
 
 impl PipeExtractStream {
-    pub(crate) fn recv(&self) -> anyhow::Result<PipeFrame> {
+    pub(crate) fn recv(&self) -> anyhow::Result<CaptureFrame> {
         self.receiver
             .as_ref()
             .context("extraction stream has already been closed")?
@@ -656,9 +652,9 @@ impl PipeExtractStream {
 }
 
 fn send_pipe_frame(
-    sender: &SyncSender<anyhow::Result<PipeFrame>>,
+    sender: &SyncSender<anyhow::Result<CaptureFrame>>,
     frame_barrier: &FrameBarrier,
-    frame: PipeFrame,
+    frame: CaptureFrame,
 ) -> bool {
     sender.send(Ok(frame)).is_ok() && frame_barrier.wait()
 }

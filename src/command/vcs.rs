@@ -1011,10 +1011,11 @@ fn write_stream_frames(
         let images: Vec<_> = captures
             .iter()
             .map(|frame| {
-                &frame
+                frame
                     .as_ref()
                     .expect("complete frame was checked above")
                     .image
+                    .as_ref()
             })
             .collect();
         if expected_frame == 0 {
