@@ -102,6 +102,11 @@ local function now_seconds()
 	return type(now) == "number" and now or now.unix
 end
 
+local function schedule_watch(state)
+	state.watch_token = (state.watch_token or 0) + 1
+	ya.emit("plugin", { "gridthumb", "watch " .. state.watch_token })
+end
+
 local function publish_current_request(state, request)
 	cancel_stale_preview(state)
 	local hovered = active_tab().current.hovered
@@ -121,8 +126,7 @@ local function publish_current_request(state, request)
 	request.session = state.delivery_session
 	state.delivery = { request = request, answered = false, deadline = now_seconds() + 0.5 }
 	ps.pub_to(0, "vimg-gridthumb-deliver", request)
-	state.watch_token = (state.watch_token or 0) + 1
-	ya.emit("plugin", { "gridthumb", "watch " .. state.watch_token })
+	schedule_watch(state)
 end
 
 local publish_avif_request = ya.sync(function(state, request)
@@ -131,7 +135,12 @@ local publish_avif_request = ya.sync(function(state, request)
 	local hovered = active_tab().current.hovered
 	if not hovered or request.file ~= tostring(hovered.url) then return end
 	local current = state.pending or (state.delivery and state.delivery.request)
-	if current and current.cache == request.cache and not request.refresh then return end
+	if current and current.cache == request.cache and not request.refresh then
+		-- The previous watch may have been cancelled from Yazi's task list.
+		-- Keep the existing receipt deadline and the original request number.
+		if state.delivery then schedule_watch(state) end
+		return
+	end
 	state.delivery = nil
 	state.preview = request
 	if state.delivery_session then return publish_current_request(state, request) end
@@ -146,7 +155,7 @@ local watch_delivery = ya.sync(function(state, token)
 	local delivery = state.delivery
 	if not delivery then return false end
 	local now = now_seconds()
-	if now < delivery.deadline then return true end
+	if now < delivery.deadline then return math.min(0.5, delivery.deadline - now) end
 	if not delivery.answered then
 		state.delivery_session, state.delivery = nil, nil
 		discover_service(state, delivery.request)
@@ -154,7 +163,7 @@ local watch_delivery = ya.sync(function(state, token)
 	end
 	delivery.answered, delivery.deadline = false, now + 0.5
 	ps.pub_to(0, "vimg-gridthumb-deliver", delivery.request)
-	return true
+	return 0.5
 end)
 
 local service_probe = ya.sync(function(state, token, finish)
@@ -361,8 +370,11 @@ function M:entry(job)
 		return self:start_service(tonumber(job.args[2]))
 	elseif job.args[1] == "watch" then
 		local token = tonumber(job.args[2])
-		repeat ya.sleep(0.5) until not watch_delivery(token)
-		return
+		while true do
+			local delay = watch_delivery(token)
+			if not delay then return end
+			ya.sleep(delay)
+		end
 	elseif job.args[1] ~= "refresh" then
 		return
 	end

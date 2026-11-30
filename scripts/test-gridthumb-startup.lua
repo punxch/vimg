@@ -32,7 +32,7 @@ ps = {
     sub_remote = function(event, fn) remote_events[event] = fn end,
     pub_to = function(receiver, event, body)
         assert(receiver == 0)
-        sent[#sent + 1] = { event, body }
+        sent[#sent + 1] = { event, body, now }
         if event == "vimg-gridthumb-ping" and alive == true then
             remote_events["gridthumb-service-ready"] { token = body.token, delivery_session = session }
         end
@@ -225,4 +225,55 @@ local retry = last_delivery()
 assert(retry.file == "c.mkv" and retry.request_id == current_id and retry.refresh and retry.session == session)
 answer(retry, "ready")
 assert(events[#events][1] == "peek")
+
+-- A second tab selects the same cache after the accepted F5's watch was cancelled.
+reset()
+alive, session = true, "original"
+request(nil, true)
+run_start()
+local original_id = last_delivery().request_id
+answer(last_delivery(), "accepted")
+local query_due = now + 2
+local old_job, old_event = watch_job()
+local sleeping = coroutine.create(function() plugin:entry(old_job) end)
+sleep_hook = coroutine.yield
+assert(coroutine.resume(sleeping))
+assert(coroutine.status(sleeping) == "suspended" and coroutine.close(sleeping))
+sleep_hook = nil
+alive = false
+cx.active = { current = { hovered = { url = "a.mkv" } }, preview = { skip = 0 } }
+local_events.tab()
+now = query_due - 0.25
+before = #sent
+local shown, published = {}, false
+rt = { preview = { image_delay = 0 } }
+ya.file_cache = function() return "cache" end
+ya.image_show = function(path) shown[#shown + 1] = path end
+ya.preview_widget = function(_, err) assert(not err) end
+plugin.prepare_still = function() return true end
+local stat = fs.cha
+fs.cha = function(path)
+    if published and (path == "cache.avif" or path == "cache.avif.123-1000.json") then return { len = 20 } end
+    return stat(path)
+end
+local same_key = { file = cx.active.current.hovered, skip = 0, area = {} }
+plugin:peek(same_key)
+assert(shown[#shown] == "cache")
+local rearmed, rearmed_event = watch_job()
+assert(rearmed_event > old_event, "same-cache selection must restore the cancelled watch")
+assert(#sent == before, "same-cache selection must reuse the accepted F5")
+plugin:entry(rearmed)
+assert(#sent == before + 1 and sent[#sent][1] == "vimg-gridthumb-deliver")
+assert(sent[#sent][2].request_id == original_id and sent[#sent][2].refresh)
+assert(math.abs(sent[#sent][3] - query_due) < 1e-6, "reselection must preserve the original query deadline")
+assert(events[#events][2][2]:match("^start "), "the unanswered query must trigger rediscovery")
+session, alive = "replacement", true
+plugin:start_service(state.service_token)
+local replay = last_delivery()
+assert(replay.session == session and replay.request_id == original_id and replay.refresh)
+published = true
+answer(replay, "ready")
+assert(events[#events][1] == "peek" and events[#events][2].only_if == "a.mkv")
+plugin:peek(same_key)
+assert(shown[#shown] == "cache.avif")
 print("gridthumb delivery: direct admission, retry identity, crash after acceptance, lost completion and withdrawn interest passed")

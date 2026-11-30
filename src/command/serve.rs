@@ -270,8 +270,15 @@ impl Scheduler {
                     .find(|j| j.cache == job.cache)
                     .or_else(|| state.reruns.get_mut(&job.cache));
                 if let Some(pending) = pending {
-                    job.force_refresh |= pending.force_refresh;
-                    *pending = job.clone();
+                    // An ordinary reselection may have superseded a sender's
+                    // delivery record, but its F5 still belongs to this render.
+                    let mut refresh_ids = std::mem::take(&mut pending.refresh_ids);
+                    refresh_ids.extend(job.refresh_ids.drain());
+                    *pending = Job {
+                        force_refresh: pending.force_refresh || job.force_refresh,
+                        refresh_ids,
+                        ..job.clone()
+                    };
                 } else {
                     // The current writer has already started. Refresh in a successor.
                     state.reruns.insert(job.cache.clone(), job.clone());

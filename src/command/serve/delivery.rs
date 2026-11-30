@@ -237,6 +237,12 @@ mod tests {
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["refresh_ids"].clone()
     }
 
+    fn legacy_refresh(service: &Scheduler, job: &Job) {
+        let body =
+            serde_json::json!({"file":job.file,"cache":job.cache,"latest":true,"refresh":true});
+        submit_dds_message(&format!("{REQUEST_EVENT},0,56,{body}"), service).unwrap();
+    }
+
     #[test]
     fn retransmission_observes_admission_and_completion_without_repeating_a_refresh() {
         let scheduler = new_service();
@@ -300,6 +306,51 @@ mod tests {
     }
 
     #[test]
+    fn legacy_refresh_after_ordinary_reselection_preserves_the_f5_across_restart() {
+        for behind_active_job in [false, true] {
+            let root = temporary_test_dir("reselect-legacy-restart");
+            let job = cached_test_job(&root);
+            publish_manifest(&job, CaptureBackendPolicy::Auto).unwrap();
+            let service = new_service();
+            let active = behind_active_job.then(|| {
+                assert_eq!(request(&service, &job, "78", 1, false), "accepted");
+                service.next()
+            });
+            assert_eq!(request(&service, &job, "12", 3, true), "accepted");
+            assert_eq!(request(&service, &job, "12", 4, true), "accepted");
+            assert_eq!(request(&service, &job, "12", 5, false), "accepted");
+            legacy_refresh(&service, &job);
+
+            let mut renders = 0;
+            if let Some(active) = active {
+                assert_eq!(
+                    complete(&service, &active, &mut renders).outcome,
+                    ServiceJobOutcome::Reused
+                );
+            }
+            let refreshed = complete(&service, &service.next(), &mut renders);
+            assert_eq!(refreshed.outcome, ServiceJobOutcome::Published);
+            assert_eq!(refreshed.delivery_numbers["12"], 5);
+            assert!(refreshed.subscribers.iter().any(|id| id == "56"));
+            assert_eq!(saved_receipts(&job), serde_json::json!({"12":4}));
+            assert_eq!(renders, 1);
+
+            let restarted = new_service();
+            assert_eq!(request(&restarted, &job, "12", 4, true), "accepted");
+            assert_eq!(
+                complete(&restarted, &restarted.next(), &mut renders).outcome,
+                ServiceJobOutcome::Reused
+            );
+            assert_eq!(request(&restarted, &job, "12", 4, true), "ready");
+            assert_eq!(
+                renders, 1,
+                "replaying the published F5 must not encode again"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn mixed_refreshes_force_one_render_and_remember_numbered_requests_after_restart() {
         for already_running in [false, true] {
             for legacy_first in [false, true] {
@@ -309,10 +360,6 @@ mod tests {
                 let numbered = |service: &Scheduler| {
                     assert_eq!(request(service, &job, "12", 6, true), "accepted");
                     assert_eq!(request(service, &job, "34", 5, true), "accepted");
-                };
-                let legacy = |service: &Scheduler| {
-                    let body = serde_json::json!({"file":job.file,"cache":job.cache,"latest":true,"refresh":true});
-                    submit_dds_message(&format!("{REQUEST_EVENT},0,56,{body}"), service).unwrap();
                 };
                 let initial = new_service();
                 numbered(&initial);
@@ -327,11 +374,11 @@ mod tests {
                     service.next()
                 });
                 if legacy_first {
-                    legacy(&service);
+                    legacy_refresh(&service, &job);
                 }
                 numbered(&service);
                 if !legacy_first {
-                    legacy(&service);
+                    legacy_refresh(&service, &job);
                 }
                 if let Some(active) = active {
                     assert_eq!(
