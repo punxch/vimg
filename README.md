@@ -129,7 +129,10 @@ one current preview interest: switching previews removes its previous interest,
 and a queued job with no remaining requester is removed. Hovering another file
 or switching tabs also sends `vimg-gridthumb-cancel` with the previous `cache`,
 including when the new file already has a cache or needs no video preview.
-Running jobs finish and populate their caches. Shared requests from other
+When the last requester leaves, a running job stops at a capture or encoding
+checkpoint. Its worker cleans up before starting another job. Selecting the
+same cache again during cleanup schedules a fresh run. A job that has already
+started publishing finishes installing its AVIF and manifest. Shared requests from other
 instances and ordinary requests without `latest` remain intact; `gridthumb send`
 keeps its batch behavior. Interactive interest and cancellation use the DDS
 sender ID, and cancellation only matches that sender's current cache.

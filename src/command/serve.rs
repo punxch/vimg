@@ -1,3 +1,4 @@
+use super::vcs::PreviewRun;
 use crate::command;
 use anyhow::{Context, ensure};
 use std::{
@@ -180,9 +181,9 @@ struct QueueState {
     subscribers: HashMap<PathBuf, HashSet<String>>,
     previews: HashMap<String, PathBuf>,
     queued: VecDeque<Job>,
-    active: HashSet<PathBuf>,
-    // A refresh arriving during capture must run after that capture finishes.
-    refreshes: HashMap<PathBuf, Job>,
+    active: HashMap<PathBuf, Arc<PreviewRun>>,
+    // A refresh, or renewed interest in a cancelling run, waits for cleanup.
+    reruns: HashMap<PathBuf, Job>,
 }
 
 struct Scheduler {
@@ -230,11 +231,14 @@ impl Scheduler {
         }
         if state.jobs.contains(&job.cache) {
             add_subscriber(&mut state, &job, latest);
-            if job.refresh {
-                if state.active.contains(&job.cache) {
-                    state.refreshes.insert(job.cache.clone(), job.clone());
-                } else if let Some(queued) = state.queued.iter_mut().find(|j| j.cache == job.cache)
-                {
+            if let Some(run) = state.active.get(&job.cache) {
+                // Renewed interest must wait for the cancelled writer to leave.
+                // An ordinary request cannot downgrade an already pending refresh.
+                if job.refresh || (run.is_cancelled() && !state.reruns.contains_key(&job.cache)) {
+                    state.reruns.insert(job.cache.clone(), job.clone());
+                }
+            } else if job.refresh {
+                if let Some(queued) = state.queued.iter_mut().find(|j| j.cache == job.cache) {
                     *queued = job.clone();
                 }
             }
@@ -290,20 +294,19 @@ impl Scheduler {
         // Taking the newest entry preserves interactive priority. The oldest
         // queued entry is the one replaced at the Admission limit.
         let job = state.queued.pop_back().unwrap();
-        state.active.insert(job.cache.clone());
+        state.active.insert(job.cache.clone(), Arc::default());
         job
     }
 
     fn finish(&self, cache: &Path) -> Vec<String> {
         let mut state = self.state.lock().unwrap();
-        if let Some(refresh) = state.refreshes.remove(cache) {
-            state.active.remove(cache);
-            state.queued.push_back(refresh);
+        state.active.remove(cache);
+        if let Some(next_job) = state.reruns.remove(cache) {
+            state.queued.push_back(next_job);
             self.ready.notify_one();
             return Vec::new();
         }
         state.jobs.remove(cache);
-        state.active.remove(cache);
         let mut subscribers = state.subscribers.remove(cache).unwrap_or_default();
         state.previews.retain(|id, current| {
             if current == cache {
@@ -327,7 +330,10 @@ fn remove_orphaned_preview(state: &mut QueueState, cache: &Path) {
         state.queued.remove(index);
         state.jobs.remove(cache);
     }
-    state.refreshes.remove(cache);
+    if let Some(run) = state.active.get(cache) {
+        run.cancel();
+    }
+    state.reruns.remove(cache);
 }
 
 fn add_subscriber(state: &mut QueueState, job: &Job, latest: bool) {
@@ -524,7 +530,10 @@ fn worker(
             &scheduler,
             &job,
             capture_backend,
-            |backend| run_vcs(&job.file, &job.cache, job.media.as_ref(), backend),
+            |backend, control| {
+                vcs_for_job(&job.file, &job.cache, job.media.as_ref(), backend)
+                    .run_with_control(control)
+            },
             || publish_manifest(&job, capture_backend),
         );
         if std::env::var("VIMG_PROTO_MI_STATS").is_ok_and(|value| value == "1") {
@@ -545,6 +554,13 @@ fn worker(
                 );
                 println!(
                     "[serve:{worker_id}] Done: {} ({:.1}s)",
+                    job.file_name(),
+                    started.elapsed().as_secs_f32()
+                );
+            }
+            ServiceJobOutcome::Cancelled => {
+                println!(
+                    "[serve:{worker_id}] Cancelled: {} ({:.3}s)",
                     job.file_name(),
                     started.elapsed().as_secs_f32()
                 );
@@ -570,6 +586,7 @@ struct ServiceCompletion {
 enum ServiceJobOutcome {
     Published,
     Reused,
+    Cancelled,
     Failed(String),
 }
 
@@ -577,16 +594,17 @@ fn complete_job(
     scheduler: &Scheduler,
     job: &Job,
     capture_backend: command::CaptureBackendPolicy,
-    run_capture: impl FnOnce(command::CaptureBackendPolicy) -> anyhow::Result<()>,
+    run_capture: impl FnOnce(command::CaptureBackendPolicy, &PreviewRun) -> anyhow::Result<()>,
     publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> ServiceCompletion {
+    let control = Arc::clone(&scheduler.state.lock().unwrap().active[&job.cache]);
     if !job.refresh && cache_is_current(job, capture_backend) {
         return ServiceCompletion {
             outcome: ServiceJobOutcome::Reused,
             subscribers: scheduler.finish(&job.cache),
         };
     }
-    let outcome = match run_capture(capture_backend) {
+    let outcome = match run_capture(capture_backend, &control) {
         Ok(()) => match publish() {
             Ok(()) => ServiceJobOutcome::Published,
             Err(error) => {
@@ -594,6 +612,7 @@ fn complete_job(
                 ServiceJobOutcome::Failed(error.to_string())
             }
         },
+        Err(_) if control.is_cancelled() => ServiceJobOutcome::Cancelled,
         Err(error) => {
             eprintln!("[serve] Error: {}: {error}", job.file_name());
             ServiceJobOutcome::Failed(error.to_string())
@@ -768,6 +787,7 @@ impl Send {
     }
 }
 
+#[cfg(test)]
 fn run_vcs(
     video: &Path,
     output: &Path,
@@ -955,6 +975,87 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_writer_releases_cache_before_reselected_job_starts() {
+        let scheduler = Scheduler {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+        };
+        let mut request = job("shared.avif");
+        for id in ["1", "2"] {
+            request.yazi_id = Some(id.into());
+            scheduler.submit_inner(request.clone(), true);
+        }
+        let active = scheduler.next();
+        let result = complete_job(
+            &scheduler,
+            &active,
+            command::CaptureBackendPolicy::Auto,
+            |_, run| {
+                scheduler.cancel_preview("1", &active.cache);
+                assert!(!run.is_cancelled(), "second instance is still waiting");
+                scheduler.cancel_preview("2", &active.cache);
+                assert!(run.is_cancelled());
+                request.refresh = true;
+                scheduler.submit_inner(request.clone(), true);
+                request.refresh = false;
+                scheduler.submit_inner(request.clone(), true);
+                assert!(run.is_cancelled());
+                assert!(scheduler.state.lock().unwrap().queued.is_empty());
+                anyhow::bail!("interrupted at frame boundary")
+            },
+            || panic!("cancelled job must not publish a manifest"),
+        );
+        assert_eq!(result.outcome, ServiceJobOutcome::Cancelled);
+        assert!(result.subscribers.is_empty());
+        let fresh = scheduler.next();
+        assert!(fresh.refresh);
+        let result = complete_job(
+            &scheduler,
+            &fresh,
+            command::CaptureBackendPolicy::Auto,
+            |_, run| {
+                assert!(!run.is_cancelled());
+                Ok(())
+            },
+            || Ok(()),
+        );
+        assert_eq!(result.subscribers, ["2"]);
+        assert_eq!(result.outcome, ServiceJobOutcome::Published);
+    }
+
+    #[test]
+    fn active_batch_survives_the_last_preview_leaving() {
+        for subscriber in [None, Some("batch".to_owned())] {
+            let scheduler = Scheduler {
+                state: Mutex::default(),
+                ready: Condvar::new(),
+            };
+            let mut request = job("shared.avif");
+            request.yazi_id = Some("interactive".into());
+            scheduler.submit_inner(request.clone(), true);
+            let active = scheduler.next();
+            request.yazi_id = subscriber.clone();
+            scheduler.submit(request);
+            scheduler.cancel_preview("interactive", &active.cache);
+            let result = complete_job(
+                &scheduler,
+                &active,
+                command::CaptureBackendPolicy::Auto,
+                |_, run| {
+                    assert!(!run.is_cancelled());
+                    Ok(())
+                },
+                || Ok(()),
+            );
+            assert_eq!(result.outcome, ServiceJobOutcome::Published);
+            assert_eq!(
+                result.subscribers,
+                subscriber.into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn cancel_preview_is_scoped_to_sender_and_cache() {
         let scheduler = Scheduler {
             state: Mutex::new(QueueState::default()),
@@ -1036,7 +1137,7 @@ mod tests {
                 &scheduler,
                 &active,
                 policy,
-                |backend| {
+                |backend, _| {
                     applied_policy.set(Some(backend));
                     Ok(())
                 },
@@ -1084,7 +1185,7 @@ mod tests {
             &scheduler,
             &active,
             command::CaptureBackendPolicy::Auto,
-            |policy| {
+            |policy, _| {
                 assert_eq!(policy, command::CaptureBackendPolicy::Auto);
                 let _selected = crate::command::vcs::execute_vcs_backend_candidates(
                     &vcs,
@@ -1143,7 +1244,7 @@ mod tests {
             &scheduler,
             &active,
             command::CaptureBackendPolicy::Auto,
-            |_| anyhow::bail!("injected fatal capture error"),
+            |_, _| anyhow::bail!("injected fatal capture error"),
             || {
                 published.set(true);
                 Ok(())
@@ -1334,7 +1435,7 @@ mod tests {
             &scheduler,
             &active,
             policy,
-            |_| panic!("cache hit must not run capture"),
+            |_, _| panic!("cache hit must not run capture"),
             || panic!("cache hit must not republish"),
         );
         assert_eq!(completion.outcome, ServiceJobOutcome::Reused);
@@ -1364,7 +1465,7 @@ mod tests {
             &scheduler,
             &active,
             policy,
-            |_| {
+            |_, _| {
                 captured.set(true);
                 Ok(())
             },
@@ -1408,7 +1509,7 @@ mod tests {
             let state = scheduler.state.lock().unwrap();
             assert_eq!(state.jobs.len(), 1);
             assert_eq!(state.queued.len(), 1);
-            assert!(state.refreshes.is_empty());
+            assert!(state.reruns.is_empty());
         }
         let fresh = scheduler.next();
         assert!(fresh.refresh);
@@ -1433,7 +1534,7 @@ mod tests {
         let state = scheduler.state.lock().unwrap();
         assert!(state.jobs.is_empty());
         assert!(state.queued.is_empty());
-        assert!(state.refreshes.is_empty());
+        assert!(state.reruns.is_empty());
     }
 
     #[test]
@@ -1732,7 +1833,7 @@ mod tests {
                         let job = scheduler.next();
                         let job_started = Instant::now();
                         let result = complete_job(scheduler, &job, policy,
-                            |backend| run_vcs(&job.file, &job.cache, job.media.as_ref(), backend),
+                            |backend, control| vcs_for_job(&job.file, &job.cache, job.media.as_ref(), backend).run_with_control(control),
                             || publish_manifest(&job, policy));
                         assert_eq!(result.outcome, ServiceJobOutcome::Published);
                         let elapsed = started.get().unwrap().elapsed().as_secs_f64();
@@ -1774,7 +1875,7 @@ mod tests {
                 &scheduler,
                 &active,
                 policy,
-                |_| panic!("cached batch job rendered again"),
+                |_, _| panic!("cached batch job rendered again"),
                 || panic!("cached batch job republished"),
             );
             assert_eq!(result.outcome, ServiceJobOutcome::Reused);
@@ -1841,7 +1942,7 @@ mod tests {
                 &scheduler,
                 &active,
                 policy,
-                |backend| {
+                |backend, _| {
                     if std::env::var_os("VIMG_BENCH_PROFILE").is_some() {
                         let mut vcs = vcs_for_job(
                             &active.file,
@@ -1872,7 +1973,7 @@ mod tests {
                 &scheduler,
                 &active,
                 policy,
-                |_| panic!("repeat request rendered again"),
+                |_, _| panic!("repeat request rendered again"),
                 || panic!("repeat request republished"),
             );
             let cached = started.elapsed().as_secs_f64();

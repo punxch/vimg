@@ -8,6 +8,7 @@ use std::{
     fs,
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU8, Ordering},
     time::{Duration, Instant},
 };
 
@@ -84,8 +85,54 @@ pub struct Vcs {
     pub(crate) authority_manifest: Option<PathBuf>,
 }
 
+/// Publication and cancellation compete for a single transition. Once the
+/// completed AVIF is being installed, its manifest must also be finalized.
+#[derive(Default)]
+pub(super) struct PreviewRun(AtomicU8);
+
+impl PreviewRun {
+    const RENDERING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const PUBLISHING: u8 = 2;
+
+    pub(super) fn cancel(&self) {
+        let _ = self.0.compare_exchange(
+            Self::RENDERING,
+            Self::CANCELLED,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == Self::CANCELLED
+    }
+
+    fn checkpoint(&self) -> anyhow::Result<()> {
+        ensure!(!self.is_cancelled(), "preview cancelled");
+        Ok(())
+    }
+
+    fn begin_publication(&self) -> anyhow::Result<()> {
+        self.0
+            .compare_exchange(
+                Self::RENDERING,
+                Self::PUBLISHING,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .map_err(|_| anyhow::anyhow!("preview cancelled"))?;
+        Ok(())
+    }
+}
+
 impl Vcs {
-    pub fn run(mut self) -> anyhow::Result<()> {
+    pub fn run(self) -> anyhow::Result<()> {
+        self.run_with_control(&PreviewRun::default())
+    }
+
+    pub(super) fn run_with_control(mut self, control: &PreviewRun) -> anyhow::Result<()> {
+        control.checkpoint()?;
         let profile = self.profile;
         let authority_manifest = self.authority_manifest.take();
         let total_started = Instant::now();
@@ -162,6 +209,7 @@ impl Vcs {
             .unwrap_or_else(|| std::path::Path::new("."));
         fs::create_dir_all(out_parent)?;
         let attempt_context = VcsAttemptContext {
+            control,
             authority_manifest: authority_manifest.as_deref(),
             spinner: &spinner,
             out_parent,
@@ -224,6 +272,7 @@ impl Vcs {
             None
         };
 
+        control.begin_publication()?;
         if let Some(prepared_authority) = prepared_authority {
             let publication = OutputPublication::publish(&attempt.temp_output.path, &out_file)?;
             attempt.temp_output.disarm();
@@ -518,6 +567,7 @@ fn profile_attempt_line(
 }
 
 struct VcsAttemptContext<'a> {
+    control: &'a PreviewRun,
     authority_manifest: Option<&'a std::path::Path>,
     spinner: &'a indicatif::ProgressBar,
     out_parent: &'a std::path::Path,
@@ -714,6 +764,10 @@ fn run_vcs_attempt(
     backend: command::CaptureBackendPolicy,
     context: &VcsAttemptContext,
 ) -> Result<VcsAttempt, command::CaptureAttemptError> {
+    context
+        .control
+        .checkpoint()
+        .map_err(command::CaptureAttemptError::fatal)?;
     ensure_backend_preview_profile(vcs, backend, context.is_jpg, context.is_webp).map_err(
         |error| command::CaptureBackendFailure::unavailable(backend, "eligibility", error),
     )?;
@@ -737,6 +791,10 @@ fn run_vcs_attempt(
     if std::env::var("VIMG_PROTO_SKIP_ENCODE").is_ok_and(|value| value == "1") {
         let mut drained = StreamTimings::default();
         loop {
+            context
+                .control
+                .checkpoint()
+                .map_err(command::CaptureAttemptError::fatal)?;
             match stream.recv() {
                 Ok(_) => drained.frames_before_first_grid += 1,
                 Err(_) => break,
@@ -767,14 +825,12 @@ fn run_vcs_attempt(
         .transpose()
         .map_err(command::CaptureAttemptError::fatal)?;
     context.spinner.set_message("Joining");
-    let stream_timings = write_stream_frames(
-        &stream,
-        vcs.columns,
-        context.labels,
-        &mut encoder,
-        context.profile,
-        &mut authority,
-    )?;
+    let stream_timings =
+        write_stream_frames(&stream, vcs.columns, context, &mut encoder, &mut authority)?;
+    context
+        .control
+        .checkpoint()
+        .map_err(command::CaptureAttemptError::fatal)?;
     let encoder_tail = encoder.finish(if context.is_jpg {
         "jpg"
     } else if context.is_webp {
@@ -867,20 +923,20 @@ fn spawn_attempt_encoder(
 fn write_stream_frames(
     stream: &command::CaptureStream,
     columns: u32,
-    labels: &[String],
+    context: &VcsAttemptContext,
     encoder: &mut GridEncoder,
-    profile: bool,
     authority: &mut Option<command::AuthorityRecorder>,
 ) -> Result<StreamTimings, command::CaptureAttemptError> {
     let started = Instant::now();
     let mut timings = StreamTimings::default();
+    let profile = context.profile;
     let plan = stream.plan();
     let join_started = profile.then(Instant::now);
     let joiner = command::MemoryJoiner::new(
         plan.frame_dimensions(),
         plan.capture_count(),
         columns,
-        labels,
+        context.labels,
     )
     .map_err(command::CaptureAttemptError::fatal)?;
     if let Some(join_started) = join_started {
@@ -892,6 +948,10 @@ fn write_stream_frames(
             .get(&expected_frame)
             .is_none_or(|captures| captures.iter().any(Option::is_none))
         {
+            context
+                .control
+                .checkpoint()
+                .map_err(command::CaptureAttemptError::fatal)?;
             let receive_started = profile.then(Instant::now);
             let frame = stream.recv()?;
             if expected_frame == 0 {
@@ -943,6 +1003,10 @@ fn write_stream_frames(
             captures[capture_index] = Some(frame);
         }
 
+        context
+            .control
+            .checkpoint()
+            .map_err(command::CaptureAttemptError::fatal)?;
         let captures = pending.remove(&expected_frame).unwrap();
         let images: Vec<_> = captures
             .iter()
@@ -1096,6 +1160,18 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn cancellation_and_publication_are_mutually_exclusive() {
+        let cancelled = PreviewRun::default();
+        cancelled.cancel();
+        assert!(cancelled.begin_publication().is_err());
+
+        let publishing = PreviewRun::default();
+        publishing.begin_publication().unwrap();
+        publishing.cancel();
+        assert!(!publishing.is_cancelled());
     }
 
     #[test]

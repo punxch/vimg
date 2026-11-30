@@ -31,15 +31,17 @@ existing preview and does not display the newly published animated cache.
 
 Keep legacy/batch subscriptions separate from interactive interest, including
 anonymous batch requests. A shared job survives while any requester remains.
-Executing jobs complete and publish their cache, even after losing all preview
-interest. No per-job capture cancellation or image/encoder changes are needed.
+A running job cancels cooperatively once its last requester leaves. It keeps
+its worker and cache reservation through cleanup. Renewed interest in the same
+cache schedules one successor. Once publication begins, the writer completes
+the AVIF and manifest together with respect to cancellation.
 
 ## Consequences
 
 The service performs less unnecessary work after rapid navigation, without
 changing the ten-job admission limit or the configurable executing-job limit.
-It still waits for the residual runtime of an already executing job. Clients
-that omit `latest` keep the existing behavior. Abrupt client termination is not
+A waiting preview can start when the obsolete job reaches a checkpoint and
+releases its resources. Clients that omit `latest` keep the existing behavior. Abrupt client termination is not
 detected by this protocol; no inactivity timeout is inferred from silence.
 
 Regression tests exercise the DDS parsing and scheduler seam, mixed interactive
