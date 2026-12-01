@@ -468,11 +468,44 @@ function M:preload(job)
 	return self:prepare_still(job, cache)
 end
 
-function M:prepare_still(job, cache, token)
+-- ya.file_cache includes the source URL, stat signature and scroll position.
+-- Keep only overlapping preparations in the shared Yazi VM. A child scope
+-- wakes the followers even if Yazi drops the owner's VM inside Command:output().
+local join_still = ya.sync(function(state, key, ticket)
+	state.preparing = state.preparing or {}
+	state.still_waiters = state.still_waiters or {}
+	for k, v in pairs(state.preparing) do
+		if v.done:cancelled() then state.preparing[k] = nil end
+	end
+	for k, v in pairs(state.still_waiters) do
+		if v.scope:cancelled() then state.still_waiters[k] = nil end
+	end
+	if ticket then
+		local waiter = state.still_waiters[ticket]
+		state.still_waiters[ticket] = nil
+		if waiter and waiter.work.result then return nil, nil, waiter.work.result end
+	end
+
+	state.still_ticket = (state.still_ticket or 0) + 1
+	local id, work = state.still_ticket, state.preparing[key]
+	if work then
+		state.still_waiters[id] = { scope = rt.scope(), work = work }
+		return id, ya.clone(work.done)
+	end
+	state.preparing[key] = { id = id, done = rt.scope():child() }
+	return id
+end)
+
+local complete_still = ya.sync(function(state, key, id, result)
+	local work = state.preparing[key]
+	if not work or work.id ~= id then return end
+	work.result = result
+	state.preparing[key] = nil
+	work.done:cancel()
+end)
+
+local function prepare_jpeg(self, job, cache)
 	local cha = file_stat(cache)
-	-- Both cover-art and ordinary video accept 0..90. A cached JPEG in
-	-- that range can be shown immediately on a seek without probing again.
-	if token and job.skip <= 90 and cha and cha.len > 0 then return true end
 	local meta, err
 	if not (cha and cha.len > 0) then
 		meta = self.prepare_preview(job, cache)
@@ -485,18 +518,13 @@ function M:prepare_still(job, cache, token)
 	elseif not meta.format.duration then
 		return true, Err("Failed to get video duration")
 	end
-	media_descriptors[tostring(job.file.url)] = media_descriptor(job.file.url, meta)
+	local result = { descriptor = media_descriptor(job.file.url, meta) }
 
 	local pic = M.has_pic(meta)
 	local percent = (pic and 0 or 5) + job.skip
 	if percent > 95 then
-		local limit = pic and 95 or 90
-		if token then
-			clamp_still(token, limit)
-		else
-			ya.emit("peek", { limit, only_if = job.file.url, upper_bound = true })
-		end
-		return false
+		result.limit = pic and 95 or 90
+		return false, nil, result
 	end
 
 	-- method 1: ffmpeg single-frame cache (skip if exists)
@@ -525,7 +553,7 @@ function M:prepare_still(job, cache, token)
 			"-vframes", 1, "-threads:v", 1,
 			"-q:v", 31 - math.floor(rt.preview.image_quality * 0.3),
 			"-vf", string.format("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear", rt.preview.max_width, rt.preview.max_height),
-			"-f", "image2",
+			"-f", "image2", "-atomic_writing", "1",
 			"-y", tostring(cache),
 		}):status()
 
@@ -536,7 +564,47 @@ function M:prepare_still(job, cache, token)
 		end
 	end
 
-	return true
+	return true, nil, result
+end
+
+local function shared_jpeg(self, job, cache)
+	if not rt or not rt.scope then return prepare_jpeg(self, job, cache) end
+	local key, ticket = tostring(cache), nil
+	while true do
+		local done, result
+		ticket, done, result = join_still(key, ticket)
+		if result then
+			-- A concurrent refresh may have removed the JPEG since publication.
+			local cha = file_stat(cache)
+			if result.limit or (cha and cha.len > 0) then return not result.limit, nil, result end
+		elseif done then
+			done()
+		else
+			local ran, ok, err, prepared = pcall(prepare_jpeg, self, job, cache)
+			complete_still(key, ticket, prepared)
+			if not ran then error(ok, 0) end
+			return ok, err, prepared
+		end
+	end
+end
+
+function M:prepare_still(job, cache, token)
+	if token and job.skip <= 90 then
+		local cha = file_stat(cache)
+		if cha and cha.len > 0 then return true end
+	end
+	local ok, err, result = shared_jpeg(self, job, cache)
+	if result then
+		media_descriptors[tostring(job.file.url)] = result.descriptor
+		if result.limit then
+			if token then
+				clamp_still(token, result.limit)
+			else
+				ya.emit("peek", { result.limit, only_if = job.file.url, upper_bound = true })
+			end
+		end
+	end
+	return ok, err
 end
 
 --- Queue AVIF generation via gridthumb serve without delaying the static preview.
