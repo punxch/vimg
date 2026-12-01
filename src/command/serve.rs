@@ -514,6 +514,11 @@ impl Scheduler {
         });
         #[cfg(not(all(windows, feature = "in-process-decode")))]
         let awaiting_probe = false;
+        // A probing or unnumbered selection keeps the previous numbered receipt
+        // available for exact retries. Cache-only withdrawals now belong to the new selection.
+        if awaiting_probe || admission.delivery.is_none() {
+            admission.supersede_previous_selection(state);
+        }
         state.prioritize_arrival(&admission, awaiting_probe);
         #[cfg(all(windows, feature = "in-process-decode"))]
         if awaiting_probe {
@@ -628,8 +633,7 @@ impl Scheduler {
             return;
         }
         if let Some(rejected) = state.rejected_deliveries.get_mut(id)
-            && rejected.cache == cache
-            && request_id.is_none_or(|n| n == rejected.number)
+            && rejected.matches_cancel(cache, request_id)
         {
             rejected.finish(DeliveryStatus::Cancelled);
             if request_id.is_some() {
@@ -639,8 +643,11 @@ impl Scheduler {
         // A legacy cancellation of the live preview goes straight to withdraw_interest.
         // A numbered cancellation can address a receipt that no longer owns that preview.
         if request_id.is_some() || !current_preview {
-            let delivery = state.deliveries.get_mut(id).filter(|d| d.cache == cache);
-            if request_id.is_some() && request_id != delivery.as_ref().map(|d| d.number) {
+            let delivery = state
+                .deliveries
+                .get_mut(id)
+                .filter(|d| d.matches_cancel(cache, request_id));
+            if request_id.is_some() && delivery.is_none() {
                 return;
             }
             if let Some(delivery) = delivery
@@ -804,15 +811,10 @@ impl QueueState {
         if self.checking_deliveries.is_empty() {
             return false;
         }
-        let current = self
-            .deliveries
-            .get_mut(sender)
-            .filter(|d| d.cache == cache && matches!(d.status, DeliveryStatus::CheckingCache));
-        let Some(number) = request_id.or_else(|| {
-            // An unnumbered cancel targets the live selection if there is one.
-            let record = current.as_ref()?;
-            (!self.previews.contains_key(sender)).then_some(record.number)
-        }) else {
+        let current = self.deliveries.get_mut(sender).filter(|d| {
+            d.matches_cancel(cache, request_id) && matches!(d.status, DeliveryStatus::CheckingCache)
+        });
+        let Some(number) = request_id.or_else(|| current.as_ref().map(|d| d.number)) else {
             return false;
         };
         if !self
@@ -821,7 +823,7 @@ impl QueueState {
         {
             return false;
         }
-        if let Some(record) = current.filter(|d| d.number == number) {
+        if let Some(record) = current {
             record.finish(DeliveryStatus::Cancelled);
         }
         true

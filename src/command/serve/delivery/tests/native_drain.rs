@@ -41,6 +41,15 @@ fn pause_probe(temporary: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>, mpsc:
     (checking, resume, done)
 }
 
+fn pause_cache_check(job: &Job) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (check, entered, resume) = gate();
+    testing::CACHE_CHECKS
+        .lock()
+        .unwrap()
+        .insert(job.cache.clone(), check);
+    (entered, resume)
+}
+
 #[derive(Default)]
 struct Hooks {
     before_job: Option<Gate>,
@@ -178,8 +187,11 @@ impl Service {
         );
     }
 
-    fn cancel(&self, job: &Job, sender: &str, number: u64) {
-        let body = serde_json::json!({"cache": job.cache, "request_id": number});
+    fn cancel(&self, job: &Job, sender: &str, number: impl Into<Option<u64>>) {
+        let mut body = serde_json::json!({"cache": job.cache});
+        if let Some(number) = number.into() {
+            body["request_id"] = number.into();
+        }
         submit_dds_message(
             &format!("{CANCEL_EVENT},0,{sender},{body}"),
             &self.scheduler,
@@ -831,7 +843,7 @@ native_test! {
     }
 }
 
-fn check_shared_cache_withdrawal(batch: bool) {
+fn check_shared_cache_withdrawal(batch: bool, request_id: Option<u64>) {
     let service = Service::new(&["serve"]);
     let warm = service.job("warm.avif");
     service.submit(&warm, "34", 1);
@@ -853,11 +865,7 @@ fn check_shared_cache_withdrawal(batch: bool) {
     }
     service.submit(&warm, "34", 17);
     service.submit(&warm, "56", 42);
-    let (pause, checking, resume_check) = gate();
-    testing::CACHE_CHECKS
-        .lock()
-        .unwrap()
-        .insert(warm.cache.clone(), pause);
+    let (checking, resume_check) = pause_cache_check(&warm);
     drop(allow_remove);
     service.delivered(&active, "12", 2, Some(&old));
     checking.recv_timeout(TIMEOUT).unwrap();
@@ -866,7 +874,7 @@ fn check_shared_cache_withdrawal(batch: bool) {
         request(&service.scheduler, &warm, "34", 17, false),
         "accepted"
     );
-    service.cancel(&warm, "34", 17);
+    service.cancel(&warm, "34", request_id);
     assert_eq!(
         request(&service.scheduler, &warm, "34", 17, false),
         "cancelled"
@@ -917,13 +925,19 @@ fn check_shared_cache_withdrawal(batch: bool) {
 
 native_test! {
     fn withdrawing_one_number_during_shared_cache_validation_only_notifies_the_other() {
-        check_shared_cache_withdrawal(false);
+        check_shared_cache_withdrawal(false, Some(17));
     }
 }
 
 native_test! {
     fn a_batch_subscription_survives_the_same_receivers_numbered_withdrawal() {
-        check_shared_cache_withdrawal(true);
+        check_shared_cache_withdrawal(true, Some(17));
+    }
+}
+
+native_test! {
+    fn unnumbered_withdrawal_of_the_current_frozen_selection_still_notifies_its_peer() {
+        check_shared_cache_withdrawal(false, None);
     }
 }
 
@@ -1082,6 +1096,19 @@ enum LegacyF5Scenario {
     ReplayAfterDirectAdmission,
 }
 
+fn pause_hit_during_cleanup_failure(service: &Service, warm: &Job) -> (PathBuf, mpsc::Sender<()>) {
+    let fault = service.job("fault.avif");
+    let (old, release) = service.obstruct_cleanup(&fault, 1);
+    service.submit(&fault, "12", 2);
+    drop(release);
+    service.delivered(&fault, "12", 2, Some(&old));
+
+    let (checking, resume) = pause_cache_check(warm);
+    service.submit(warm, "56", 16);
+    checking.recv_timeout(TIMEOUT).unwrap();
+    (old, resume)
+}
+
 fn check_legacy_f5_delivery(scenario: LegacyF5Scenario) {
     let service = Service::new(&["serve"]);
     let warm = service.job("warm.avif");
@@ -1101,19 +1128,7 @@ fn check_legacy_f5_delivery(scenario: LegacyF5Scenario) {
         .set_modified(old_time)
         .unwrap();
     publish_manifest(&warm, CaptureBackendPolicy::Auto).unwrap();
-    let fault = service.job("fault.avif");
-    let (old, release) = service.obstruct_cleanup(&fault, 1);
-    service.submit(&fault, "12", 2);
-    drop(release);
-    service.delivered(&fault, "12", 2, Some(&old));
-
-    let (check, checking, resume_check) = gate();
-    testing::CACHE_CHECKS
-        .lock()
-        .unwrap()
-        .insert(warm.cache.clone(), check);
-    service.submit(&warm, "56", 16);
-    checking.recv_timeout(TIMEOUT).unwrap();
+    let (old, resume_check) = pause_hit_during_cleanup_failure(&service, &warm);
     let (probing, resume_probe, applied) = pause_probe(&old);
     let direct_f5 = matches!(scenario, LegacyF5Scenario::ReplayAfterDirectAdmission);
     let last_number = if direct_f5 {
@@ -1161,11 +1176,7 @@ fn check_legacy_f5_delivery(scenario: LegacyF5Scenario) {
         applied.recv_timeout(TIMEOUT).unwrap();
         // Recovery froze #16 and admitted the legacy F5. Withdraw #16
         // while its frozen validation is actually reading the warm cache.
-        let (frozen, validating, finish_validation) = gate();
-        testing::CACHE_CHECKS
-            .lock()
-            .unwrap()
-            .insert(warm.cache.clone(), frozen);
+        let (validating, finish_validation) = pause_cache_check(&warm);
         drop(resume_check);
         validating.recv_timeout(TIMEOUT).unwrap();
         if direct_f5 {
@@ -1248,6 +1259,43 @@ native_test! {
 native_test! {
     fn direct_legacy_f5_preserves_the_frozen_delivery_for_replay_and_withdrawal() {
         check_legacy_f5_delivery(LegacyF5Scenario::ReplayAfterDirectAdmission);
+    }
+}
+
+native_test! {
+    fn withdrawing_legacy_f5_twice_preserves_the_frozen_numbered_cache_hit() {
+        let service = Service::new(&["serve"]);
+        let warm = service.job("warm.avif");
+        service.submit(&warm, "56", 1);
+        service.expect_render(&warm);
+        service.delivered(&warm, "56", 1, None);
+        service.discard_finished_windows(&warm);
+
+        let (old, resume_check) = pause_hit_during_cleanup_failure(&service, &warm);
+        let (probing, resume_probe, applied) = pause_probe(&old);
+        legacy_refresh(&service.scheduler, &warm);
+        probing.recv_timeout(TIMEOUT).unwrap();
+        fs::remove_dir_all(&old).unwrap();
+        drop(resume_probe);
+        applied.recv_timeout(TIMEOUT).unwrap();
+        let (validating, finish_validation) = pause_cache_check(&warm);
+        drop(resume_check);
+        validating.recv_timeout(TIMEOUT).unwrap();
+
+        for _ in 0..2 {
+            service.cancel(&warm, "56", None);
+        }
+        assert_eq!(request(&service.scheduler, &warm, "56", 16, false), "accepted");
+        assert_quiet(&service.completed);
+        drop(finish_validation);
+        let hit = service.completion(&warm);
+        assert_eq!(hit.outcome, ServiceJobOutcome::Reused);
+        assert_ready_delivery(&warm, &hit, "56", Some(16));
+        // A delayed copy after the hit must leave the replayable receipt intact too.
+        service.cancel(&warm, "56", None);
+        assert_eq!(request(&service.scheduler, &warm, "56", 16, false), "ready");
+        assert_quiet(&service.rendered);
+        assert_quiet(&service.completed);
     }
 }
 

@@ -56,10 +56,15 @@ pub(super) struct Delivery {
     pub(super) cache: PathBuf,
     pub(super) status: DeliveryStatus,
     pub(super) refresh: bool,
+    current_selection: bool,
     updated: Instant,
 }
 
 impl Delivery {
+    pub(super) fn matches_cancel(&self, cache: &Path, request_id: Option<u64>) -> bool {
+        self.cache == cache && request_id.map_or(self.current_selection, |n| n == self.number)
+    }
+
     pub(super) fn finish(&mut self, status: DeliveryStatus) {
         self.status = status;
         self.updated = Instant::now();
@@ -93,6 +98,18 @@ fn classify_request(
 // A pending numbered request is the sender's newest interest. An unnumbered
 // request has no replay identity, so its sender may still query a prior receipt.
 impl Admission {
+    pub(super) fn supersede_previous_selection(&self, state: &mut QueueState) {
+        if self.latest
+            && let Some(sender) = &self.job.yazi_id
+        {
+            for records in [&mut state.deliveries, &mut state.rejected_deliveries] {
+                if let Some(previous) = records.get_mut(sender) {
+                    previous.current_selection = false;
+                }
+            }
+        }
+    }
+
     pub(super) fn replay(
         &self,
         state: &mut QueueState,
@@ -172,6 +189,7 @@ impl Admission {
                 cache: self.job.cache.clone(),
                 refresh: self.job.refresh_ids.get(sender) == Some(&number),
                 status: status.clone(),
+                current_selection: true,
                 updated: Instant::now(),
             },
         );
