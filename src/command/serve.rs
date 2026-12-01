@@ -196,7 +196,11 @@ struct QueueState {
     #[cfg(all(windows, feature = "in-process-decode"))]
     native_drain: Option<NativeService>,
     #[cfg(all(windows, feature = "in-process-decode"))]
-    cleanup_waiters: VecDeque<CleanupWaiters>,
+    recovery_tasks: VecDeque<RecoveryTask>,
+    // Each frozen validation owns a distinct Arc, even for the same path.
+    // Its numbered notifications remain withdrawable until the disk check finishes.
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    checking_deliveries: HashSet<(Arc<Path>, String, u64)>,
     // A rejected arrival can be newer than the sender's still-running delivery.
     // Keep its replay receipt separate from the identity used at completion.
     rejected_deliveries: HashMap<String, Delivery>,
@@ -224,6 +228,16 @@ struct NativeService {
     pending: Option<Admission>,
 }
 
+#[cfg(all(windows, feature = "in-process-decode"))]
+impl NativeService {
+    fn pending_successor(&self) -> Option<&Path> {
+        self.pending
+            .as_ref()
+            .filter(|request| request.reserves_successor)
+            .map(|request| request.job.cache.as_path())
+    }
+}
+
 struct ActiveJob {
     run: Arc<PreviewRun>,
     #[cfg(all(windows, feature = "in-process-decode"))]
@@ -246,10 +260,16 @@ enum ServiceTask {
 }
 
 #[cfg(all(windows, feature = "in-process-decode"))]
+enum RecoveryTask {
+    Check(CleanupWaiters),
+    RunSuccessor(PathBuf),
+}
+
+#[cfg(all(windows, feature = "in-process-decode"))]
 struct CleanupWaiters {
     job: Job,
     error: Arc<str>,
-    withdrawals: Option<Withdrawals>,
+    check: Option<Arc<Path>>,
     recipients: Recipients,
 }
 
@@ -266,36 +286,39 @@ impl Recipients {
 }
 
 #[cfg(all(windows, feature = "in-process-decode"))]
-type Withdrawals = Arc<Mutex<HashSet<String>>>;
-
-#[cfg(all(windows, feature = "in-process-decode"))]
 impl CleanupWaiters {
     fn resolve(
         mut self,
         scheduler: &Scheduler,
         policy: command::CaptureBackendPolicy,
     ) -> (Job, ServiceCompletion) {
-        let outcome = if self.withdrawals.is_some() && cache_is_current(&self.job, policy) {
+        let outcome = if self.check.is_some() && cache_is_current(&self.job, policy) {
             ServiceJobOutcome::Reused
         } else {
             ServiceJobOutcome::Failed(self.error.to_string())
         };
-        if let Some(withdrawals) = self.withdrawals {
+        if let Some(check) = self.check {
             let status = outcome.delivery_status();
             let mut state = scheduler.state.lock().unwrap();
-            let withdrawn = withdrawals.lock().unwrap();
-            self.recipients
-                .numbered
-                .retain(|id, _| !withdrawn.contains(id));
-            for (id, number) in &self.recipients.numbered {
+            self.recipients.numbered.retain(|id, number| {
+                let key = (Arc::clone(&check), id.clone(), *number);
+                if !state
+                    .checking_deliveries
+                    .get(&key)
+                    .is_some_and(|(owner, ..)| Arc::ptr_eq(owner, &check))
+                {
+                    return false;
+                }
+                state.checking_deliveries.remove(&key);
                 if let Some(record) = state.deliveries.get_mut(id)
                     && record.number == *number
                     && record.cache == self.job.cache
-                    && matches!(&record.status, DeliveryStatus::CheckingCache(check) if Arc::ptr_eq(check, &withdrawals))
+                    && matches!(record.status, DeliveryStatus::CheckingCache)
                 {
                     record.finish(status.clone());
                 }
-            }
+                true
+            });
         }
         let (subscribers, delivery_numbers) = self.recipients.into_delivery();
         (
@@ -318,6 +341,8 @@ struct Admission {
     job: Job,
     latest: bool,
     delivery: Option<(u64, Replies)>,
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    reserves_successor: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -390,6 +415,8 @@ impl Scheduler {
             job,
             latest,
             delivery: None,
+            #[cfg(all(windows, feature = "in-process-decode"))]
+            reserves_successor: false,
         })
     }
 
@@ -425,6 +452,12 @@ impl Scheduler {
         let interrupt = Self::replace_interest(&mut state, &admission.job, admission.latest);
         let mut displaced = None;
         let (result, receipt) = self.reserve_and_submit(&mut state, admission, &mut displaced);
+        // A reselection can move existing work ahead of a pending probe, or
+        // an eviction can release the worker without adding a new job.
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if state.native_drain.as_ref().is_some_and(|n| n.probing) {
+            self.ready.notify_one();
+        }
         drop(state);
         if let Some(handle) = interrupt {
             handle.interrupt();
@@ -455,6 +488,7 @@ impl Scheduler {
                 })
             }) {
             if previous.job.cache == admission.job.cache {
+                admission.reserves_successor = previous.reserves_successor;
                 admission.job.inherit_refresh(&mut previous.job);
             } else {
                 state.release_if_idle(&previous.job.cache);
@@ -483,6 +517,10 @@ impl Scheduler {
         state.prioritize_arrival(&admission, awaiting_probe);
         #[cfg(all(windows, feature = "in-process-decode"))]
         if awaiting_probe {
+            admission.reserves_successor |= state
+                .active
+                .get(&admission.job.cache)
+                .is_some_and(|active| active.needs_successor(&admission.job));
             let native = state.native_drain.as_mut().unwrap();
             native.probing = true;
             native.pending = Some(admission);
@@ -506,8 +544,8 @@ impl Scheduler {
             // Freeze only work admitted to the old generation. Keep the
             // pending request's reserved position through this transition.
             state.freeze_cleanup_waiters(generation.get().unwrap());
-            self.ready.notify_one();
         }
+        self.ready.notify_one();
         if let Some(request) = state.native_drain.as_mut().unwrap().pending.take() {
             let (result, receipt) = self.apply_admission(&mut state, request);
             drop(state);
@@ -570,6 +608,7 @@ impl Scheduler {
             let interrupt = state.withdraw_interest(id);
             state.release_if_idle(cache);
             let receipt = pending.record(&mut state, DeliveryStatus::Cancelled);
+            self.ready.notify_one();
             drop(state);
             if let Some(reply) = receipt {
                 reply.send();
@@ -577,6 +616,11 @@ impl Scheduler {
             if let Some(handle) = interrupt {
                 handle.interrupt();
             }
+            return;
+        }
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if state.withdraw_cache_check(id, cache, request_id) && request_id.is_some() {
+            // A newer selection may already own this sender's preview at the same path.
             return;
         }
         if let Some(rejected) = state.rejected_deliveries.get_mut(id)
@@ -594,11 +638,6 @@ impl Scheduler {
         }
         if let Some(delivery) = delivery {
             match &delivery.status {
-                #[cfg(all(windows, feature = "in-process-decode"))]
-                DeliveryStatus::CheckingCache(withdrawals) => {
-                    withdrawals.lock().unwrap().insert(id.to_owned());
-                    delivery.finish(DeliveryStatus::Cancelled);
-                }
                 DeliveryStatus::Accepted | DeliveryStatus::Ready | DeliveryStatus::Busy => {
                     delivery.finish(DeliveryStatus::Cancelled);
                 }
@@ -625,17 +664,35 @@ impl Scheduler {
         let mut state = self.state.lock().unwrap();
         let mut job = loop {
             #[cfg(all(windows, feature = "in-process-decode"))]
-            if let Some(waiters) = state.cleanup_waiters.pop_front() {
-                return ServiceTask::CheckCleanup(waiters);
+            if let Some(task) = state.recovery_tasks.pop_front() {
+                match task {
+                    RecoveryTask::Check(waiters) => return ServiceTask::CheckCleanup(waiters),
+                    RecoveryTask::RunSuccessor(key) => {
+                        if let Some(job) = state.dequeue_recovery_successor(key) {
+                            break job;
+                        }
+                        // The successor was withdrawn or evicted before its turn.
+                        continue;
+                    }
+                }
             }
             let QueueState {
                 admission_order,
                 queued,
+                #[cfg(all(windows, feature = "in-process-decode"))]
+                native_drain,
                 ..
             } = &mut *state;
+            #[cfg(all(windows, feature = "in-process-decode"))]
+            let successor = native_drain
+                .as_ref()
+                .and_then(NativeService::pending_successor);
+            #[cfg(not(all(windows, feature = "in-process-decode")))]
+            let successor: Option<&Path> = None;
             if let Some(job) = admission_order
                 .iter()
                 .rev()
+                .take_while(|key| Some(key.as_path()) != successor)
                 .find_map(|key| queued.remove(key))
             {
                 break job;
@@ -707,6 +764,59 @@ impl Scheduler {
 }
 
 impl QueueState {
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    fn dequeue_recovery_successor(&mut self, successor: PathBuf) -> Option<Job> {
+        if !self.queued.contains_key(&successor) {
+            return None;
+        }
+        for key in self.admission_order.iter().rev() {
+            // Newer arrivals can run first, unless their publication could
+            // change what a frozen validation for that same cache will read.
+            if *key != successor && self.recovery_tasks.iter().any(
+                |task| matches!(task, RecoveryTask::Check(waiters) if waiters.job.cache == *key),
+            ) {
+                continue;
+            }
+            if let Some(job) = self.queued.remove(key) {
+                if *key != successor {
+                    self.recovery_tasks
+                        .push_front(RecoveryTask::RunSuccessor(successor));
+                }
+                return Some(job);
+            }
+        }
+        None
+    }
+
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    fn withdraw_cache_check(
+        &mut self,
+        sender: &str,
+        cache: &Path,
+        request_id: Option<u64>,
+    ) -> bool {
+        if self.checking_deliveries.is_empty() {
+            return false;
+        }
+        let current = self
+            .deliveries
+            .get_mut(sender)
+            .filter(|d| d.cache == cache && matches!(d.status, DeliveryStatus::CheckingCache));
+        let Some(number) = request_id.or_else(|| current.as_ref().map(|d| d.number)) else {
+            return false;
+        };
+        if !self
+            .checking_deliveries
+            .remove(&(Arc::from(cache), sender.to_owned(), number))
+        {
+            return false;
+        }
+        if let Some(record) = current.filter(|d| d.number == number) {
+            record.finish(DeliveryStatus::Cancelled);
+        }
+        true
+    }
+
     fn prioritize_arrival(&mut self, admission: &Admission, awaiting_probe: bool) {
         let cache = &admission.job.cache;
         if self.admission_order.back() == Some(cache) {
@@ -728,9 +838,7 @@ impl QueueState {
                 .native_drain
                 .as_ref()
                 .and_then(|native| native.pending.as_ref())
-                .is_some_and(|earlier| {
-                    earlier.job.cache == *cache && active.needs_successor(&earlier.job)
-                })
+                .is_some_and(|earlier| earlier.job.cache == *cache && earlier.reserves_successor)
             {
                 return;
             }
@@ -768,7 +876,7 @@ impl QueueState {
                 return false;
             };
             let evicted = self.admission_order.remove(index).unwrap();
-            self.queued.remove(&evicted);
+            self.discard_queued(&evicted);
             self.finish_subscribers(&evicted, DeliveryStatus::Busy);
             #[cfg(all(windows, feature = "in-process-decode"))]
             if let Some(mut pending) = self.native_drain.as_mut().and_then(|native| {
@@ -781,6 +889,14 @@ impl QueueState {
         }
         self.admission_order.push_back(cache.to_owned());
         true
+    }
+
+    fn discard_queued(&mut self, cache: &Path) {
+        self.queued.remove(cache);
+        self.reruns.remove(cache);
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        self.recovery_tasks
+            .retain(|task| !matches!(task, RecoveryTask::RunSuccessor(key) if key == cache));
     }
 
     fn release_if_idle(&mut self, cache: &Path) {
@@ -848,10 +964,15 @@ impl QueueState {
         {
             return None;
         }
-        self.queued.remove(&cache);
+        self.discard_queued(&cache);
         self.release_if_idle(&cache);
-        self.reruns.remove(&cache);
         let active = self.active.get(&cache)?;
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if let Some(pending) = self.native_drain.as_mut().and_then(|n| n.pending.as_mut())
+            && pending.job.cache == cache
+        {
+            pending.reserves_successor = true;
+        }
         if active.retired {
             return None;
         }
@@ -861,37 +982,64 @@ impl QueueState {
     #[cfg(all(windows, feature = "in-process-decode"))]
     fn freeze_cleanup_waiters(&mut self, fault: &CleanupFailure) {
         let error: Arc<str> = fault.to_string().into();
-        let mut pending: VecDeque<_> = self
-            .admission_order
-            .iter()
-            .rev()
-            .filter_map(|key| self.queued.remove(key))
-            .collect();
+        // All previously admitted jobs retire here, including any queued successor.
+        self.recovery_tasks
+            .retain(|task| matches!(task, RecoveryTask::Check(_)));
+        let successor = self
+            .native_drain
+            .as_ref()
+            .and_then(NativeService::pending_successor)
+            .map(Path::to_owned);
+        let order = self.admission_order.clone();
+        let mut retiring = Vec::new();
         for (cache, active) in &mut self.active {
             // A queued refresh owns the current subscribers of the active key.
             if let Some(job) = self.reruns.remove(cache).or(active.job.take()) {
-                pending.push_front(job);
+                retiring.push(job);
             }
             active.retired = true;
         }
-        for job in pending {
-            self.release_if_idle(&job.cache);
-            let withdrawals: Option<Withdrawals> =
-                (job.cache != fault.key && !job.force_refresh).then(Arc::default);
-            let status = if let Some(check) = &withdrawals {
-                DeliveryStatus::CheckingCache(Arc::clone(check))
-            } else {
-                DeliveryStatus::Failed(Arc::clone(&error))
-            };
-            let recipients = self.finish_subscribers(&job.cache, status);
-            if !recipients.unnumbered.is_empty() || !recipients.numbered.is_empty() {
-                self.cleanup_waiters.push_back(CleanupWaiters {
-                    job,
-                    withdrawals,
-                    error: Arc::clone(&error),
-                    recipients,
-                });
+        for job in retiring {
+            self.freeze_job(job, fault, &error);
+        }
+        for key in order.into_iter().rev() {
+            if let Some(job) = self.queued.remove(&key) {
+                self.freeze_job(job, fault, &error);
             }
+            // The same key's old deliveries precede its successor. Older keys
+            // keep their fault generation but take their turn after that one job.
+            if successor.as_ref() == Some(&key) {
+                self.recovery_tasks
+                    .push_back(RecoveryTask::RunSuccessor(key));
+            }
+        }
+    }
+
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    fn freeze_job(&mut self, job: Job, fault: &CleanupFailure, error: &Arc<str>) {
+        self.release_if_idle(&job.cache);
+        let check: Option<Arc<Path>> =
+            (job.cache != fault.key && !job.force_refresh).then(|| Arc::from(job.cache.as_path()));
+        let status = if check.is_some() {
+            DeliveryStatus::CheckingCache
+        } else {
+            DeliveryStatus::Failed(Arc::clone(error))
+        };
+        let recipients = self.finish_subscribers(&job.cache, status);
+        if let Some(check) = &check {
+            for (sender, number) in &recipients.numbered {
+                self.checking_deliveries
+                    .replace((Arc::clone(check), sender.clone(), *number));
+            }
+        }
+        if !recipients.unnumbered.is_empty() || !recipients.numbered.is_empty() {
+            self.recovery_tasks
+                .push_back(RecoveryTask::Check(CleanupWaiters {
+                    job,
+                    check,
+                    error: Arc::clone(error),
+                    recipients,
+                }));
         }
     }
 }

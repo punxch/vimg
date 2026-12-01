@@ -19,7 +19,7 @@ pub(super) fn session() -> &'static str {
 pub(super) enum DeliveryStatus {
     Accepted,
     #[cfg(all(windows, feature = "in-process-decode"))]
-    CheckingCache(super::Withdrawals),
+    CheckingCache,
     Ready,
     Busy,
     Failed(Arc<str>),
@@ -31,7 +31,7 @@ impl DeliveryStatus {
         match self {
             Self::Accepted => "accepted",
             #[cfg(all(windows, feature = "in-process-decode"))]
-            Self::CheckingCache(_) => "accepted",
+            Self::CheckingCache => "accepted",
             Self::Ready => "ready",
             Self::Busy => "busy",
             Self::Failed(_) => "failed",
@@ -43,7 +43,7 @@ impl DeliveryStatus {
         match self {
             Self::Accepted => true,
             #[cfg(all(windows, feature = "in-process-decode"))]
-            Self::CheckingCache(_) => true,
+            Self::CheckingCache => true,
             _ => false,
         }
     }
@@ -222,6 +222,8 @@ pub(super) fn receive(line: &str, scheduler: &Scheduler, replies: &Replies) -> a
         job,
         latest: true,
         delivery: Some((number, replies.clone())),
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        reserves_successor: false,
     });
     Ok(())
 }

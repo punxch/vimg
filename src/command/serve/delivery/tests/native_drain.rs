@@ -1076,94 +1076,259 @@ fn assert_ready_delivery(
     );
 }
 
-native_test! {
-    fn legacy_f5_replacing_a_probe_preserves_the_number_of_the_cache_hit() {
-        let service = Service::new(&["serve"]);
-        let warm = service.job("warm.avif");
-        service.submit(&warm, "56", 1);
-        service.expect_render(&warm);
-        service.delivered(&warm, "56", 1, None);
-        service.discard_finished_windows(&warm);
-        let fault = service.job("fault.avif");
-        let (old, release) = service.obstruct_cleanup(&fault, 1);
-        service.submit(&fault, "12", 2);
-        drop(release);
-        service.delivered(&fault, "12", 2, Some(&old));
+fn check_legacy_f5_delivery(withdraw_during_check: bool) {
+    let service = Service::new(&["serve"]);
+    let warm = service.job("warm.avif");
+    service.submit(&warm, "56", 1);
+    service.expect_render(&warm);
+    service.delivered(&warm, "56", 1, None);
+    service.discard_finished_windows(&warm);
+    // A hard link keeps the original file identifiable even when a deterministic
+    // re-encode produces identical bytes. Give its valid manifest a distinct mtime.
+    let original = service.root.join("original.avif");
+    fs::hard_link(&warm.cache, &original).unwrap();
+    let old_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&original)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    publish_manifest(&warm, CaptureBackendPolicy::Auto).unwrap();
+    let fault = service.job("fault.avif");
+    let (old, release) = service.obstruct_cleanup(&fault, 1);
+    service.submit(&fault, "12", 2);
+    drop(release);
+    service.delivered(&fault, "12", 2, Some(&old));
 
-        let (check, checking, resume_check) = gate();
-        testing::CACHE_CHECKS.lock().unwrap().insert(warm.cache.clone(), check);
-        service.submit(&warm, "56", 16);
-        checking.recv_timeout(TIMEOUT).unwrap();
-        let (probing, resume_probe, _) = pause_probe(&old);
-        let (tx, rx) = mpsc::sync_channel(1);
-        receive(&delivery_line(&warm, "56", 17, false), &service.scheduler, &Replies(tx)).unwrap();
-        probing.recv_timeout(TIMEOUT).unwrap();
-        legacy_refresh(&service.scheduler, &warm);
-        let cancelled = next_reply(&rx, "56", "gridthumb-delivery");
-        assert_eq!(cancelled["request_id"], 17);
-        assert_eq!(cancelled["status"], "cancelled");
-        service.cancel(&warm, "56", 17);
-        assert_eq!(request(&service.scheduler, &warm, "56", 17, false), "cancelled");
+    let (check, checking, resume_check) = gate();
+    testing::CACHE_CHECKS
+        .lock()
+        .unwrap()
+        .insert(warm.cache.clone(), check);
+    service.submit(&warm, "56", 16);
+    checking.recv_timeout(TIMEOUT).unwrap();
+    let (probing, resume_probe, applied) = pause_probe(&old);
+    let (tx, rx) = mpsc::sync_channel(1);
+    receive(
+        &delivery_line(&warm, "56", 17, false),
+        &service.scheduler,
+        &Replies(tx),
+    )
+    .unwrap();
+    probing.recv_timeout(TIMEOUT).unwrap();
+    legacy_refresh(&service.scheduler, &warm);
+    let cancelled = next_reply(&rx, "56", "gridthumb-delivery");
+    assert_eq!(cancelled["request_id"], 17);
+    assert_eq!(cancelled["status"], "cancelled");
+    service.cancel(&warm, "56", 17);
+    assert_eq!(
+        request(&service.scheduler, &warm, "56", 17, false),
+        "cancelled"
+    );
 
+    let (before_publish, publishing, resume_publish) = gate();
+    service
+        .hooks
+        .lock()
+        .unwrap()
+        .entry(warm.cache.clone())
+        .or_default()
+        .before_publish = Some(before_publish);
+    fs::remove_dir_all(&old).unwrap();
+    if withdraw_during_check {
+        drop(resume_probe);
+        applied.recv_timeout(TIMEOUT).unwrap();
+        // Recovery froze #16 and admitted the legacy F5. Withdraw #16
+        // while its frozen validation is actually reading the warm cache.
+        let (frozen, validating, finish_validation) = gate();
+        testing::CACHE_CHECKS
+            .lock()
+            .unwrap()
+            .insert(warm.cache.clone(), frozen);
+        drop(resume_check);
+        validating.recv_timeout(TIMEOUT).unwrap();
+        service.cancel(&warm, "56", 16);
+        assert_eq!(
+            request(&service.scheduler, &warm, "56", 16, false),
+            "cancelled"
+        );
+        drop(finish_validation);
+    } else {
         drop(resume_check);
         let hit = service.completion(&warm);
         assert_eq!(hit.outcome, ServiceJobOutcome::Reused);
         assert_ready_delivery(&warm, &hit, "56", Some(16));
-
-        let (before_publish, publishing, resume_publish) = gate();
-        service.hooks.lock().unwrap().entry(warm.cache.clone()).or_default().before_publish = Some(before_publish);
-        fs::remove_dir_all(&old).unwrap();
         drop(resume_probe);
-        service.expect_render(&warm);
-        publishing.recv_timeout(TIMEOUT).unwrap();
-        assert_quiet(&service.completed);
-        drop(resume_publish);
-        let fresh = service.completion(&warm);
-        assert_eq!(fresh.outcome, ServiceJobOutcome::Published);
-        assert_ready_delivery(&warm, &fresh, "56", None);
-        assert_eq!(request(&service.scheduler, &warm, "56", 17, false), "cancelled");
-        assert_quiet(&service.rendered);
+    }
+    service.expect_render(&warm);
+    publishing.recv_timeout(TIMEOUT).unwrap();
+    assert_quiet(&service.completed);
+    let [staged]: [PathBuf; 1] = service.temporary_outputs().try_into().unwrap();
+    let encoded = fs::read(&staged).unwrap();
+    let encoded_time = fs::metadata(staged).unwrap().modified().unwrap();
+    assert_ne!(encoded_time, old_time);
+    drop(resume_publish);
+    let fresh = service.completion(&warm);
+    assert_eq!(fresh.outcome, ServiceJobOutcome::Published);
+    let mut notifications = 0;
+    notify_yazi(&warm, &fresh, |receiver, event, payload| {
+        assert_eq!((receiver, event), ("56", "gridthumb-avif-ready"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(payload)?,
+            serde_json::json!({"file": warm.file, "cache": warm.cache})
+        );
+        assert_eq!(fs::metadata(&original)?.modified()?, old_time);
+        assert_eq!(fs::metadata(&warm.cache)?.modified()?, encoded_time);
+        assert_eq!(fs::read(&warm.cache)?, encoded);
+        let source = source_descriptor(&fs::metadata(&warm.file)?)?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(manifest_path(&warm.cache, &source))?)?;
+        assert_eq!(manifest["output_size"], encoded.len() as u64);
+        assert_eq!(
+            manifest["output_modified_ns"],
+            encoded_time
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+                .to_string()
+        );
+        assert!(crate::command::serve::cache_is_current(
+            &warm,
+            CaptureBackendPolicy::Auto
+        ));
+        notifications += 1;
+        Ok(())
+    });
+    assert_eq!(notifications, 1);
+    assert_eq!(
+        request(&service.scheduler, &warm, "56", 17, false),
+        "cancelled"
+    );
+    assert_quiet(&service.rendered);
+    assert_quiet(&service.completed);
+}
+
+native_test! {
+    fn legacy_f5_replacing_a_probe_preserves_the_number_of_the_cache_hit() {
+        check_legacy_f5_delivery(false);
     }
 }
 
 native_test! {
-    fn batch_successor_keeps_its_arrival_order_when_the_active_subscriber_withdraws_during_probe() {
-        let service = Service::new(&["serve"]);
-        let a = service.job("a.avif");
-        let b = service.job("b.avif");
-        let c = service.job("c.avif");
-        for (job, number) in [(&a, 1), (&b, 2), (&c, 3)] {
-            service.submit(job, "90", number);
-            service.expect_render(job);
-            service.delivered(job, "90", number, None);
-            service.discard_finished_windows(job);
-        }
-        let fault = service.job("fault.avif");
-        let (old, release) = service.obstruct_cleanup(&fault, 1);
-        service.submit(&fault, "12", 2);
-        drop(release);
-        service.delivered(&fault, "12", 2, Some(&old));
+    fn withdrawing_the_frozen_cache_hit_after_legacy_f5_admission_only_delivers_the_refresh() {
+        check_legacy_f5_delivery(true);
+    }
+}
 
-        let (started, resume_worker) = service.pause_before_job(&a);
-        service.submit(&a, "34", 16);
-        started.recv_timeout(TIMEOUT).unwrap();
-        service.submit(&b, "56", 1);
-        let (probing, resume_probe, applied) = pause_probe(&old);
-        let batch = serde_json::json!({"cache": a.cache, "file": a.file});
-        submit_dds_message(&format!("{REQUEST_EVENT},0,78,{batch}"), &service.scheduler).unwrap();
-        probing.recv_timeout(TIMEOUT).unwrap();
-        service.submit(&c, "90", 4);
-        service.cancel(&a, "34", 16);
-        assert_eq!(request(&service.scheduler, &a, "34", 16, false), "cancelled");
-        drop(resume_probe);
-        // Keep the original A on the worker until the probe has admitted its successor.
-        applied.recv_timeout(TIMEOUT).unwrap();
-        drop(resume_worker);
-        for (job, receiver, number) in [(&c, "90", Some(4)), (&a, "78", None), (&b, "56", Some(1))] {
-            let completed = service.completion(job);
-            assert_eq!(completed.outcome, ServiceJobOutcome::Reused);
-            assert_ready_delivery(job, &completed, receiver, number);
+enum ProbeOrder {
+    ProbeFirst,
+    WorkerFirst { removed: bool },
+}
+
+fn check_batch_successor_order(order: ProbeOrder) {
+    let remove_fault = matches!(order, ProbeOrder::WorkerFirst { removed: true });
+    let service = Service::new(&["serve"]);
+    let a = service.job("a.avif");
+    let b = service.job("b.avif");
+    let c = service.job("c.avif");
+    for (job, number) in [(&a, 1), (&b, 2), (&c, 3)] {
+        if remove_fault && job.cache == b.cache {
+            continue; // The frozen B must still report its original cache miss.
         }
-        assert_quiet(&service.completed);
+        service.submit(job, "90", number);
+        service.expect_render(job);
+        service.delivered(job, "90", number, None);
+        service.discard_finished_windows(job);
+    }
+    let fault = service.job("fault.avif");
+    let (old, release) = service.obstruct_cleanup(&fault, 1);
+    service.submit(&fault, "12", 2);
+    drop(release);
+    service.delivered(&fault, "12", 2, Some(&old));
+
+    let (started, resume_worker) = service.pause_before_job(&a);
+    service.submit(&a, "34", 16);
+    started.recv_timeout(TIMEOUT).unwrap();
+    service.submit(&b, "56", 1);
+    let (probing, resume_probe, applied) = pause_probe(&old);
+    let batch = serde_json::json!({"cache": a.cache, "file": a.file});
+    submit_dds_message(&format!("{REQUEST_EVENT},0,78,{batch}"), &service.scheduler).unwrap();
+    probing.recv_timeout(TIMEOUT).unwrap();
+    service.submit(&c, "90", 4);
+    service.cancel(&a, "34", 16);
+    assert_eq!(
+        request(&service.scheduler, &a, "34", 16, false),
+        "cancelled"
+    );
+    let (b_started, run_b) = service.pause_before_job(&b);
+    let hold_c = remove_fault.then(|| {
+        let (gate, delivered, resume) = gate();
+        service
+            .after_delivery
+            .lock()
+            .unwrap()
+            .insert(c.cache.clone(), gate);
+        (delivered, resume)
+    });
+    let finish_probe = || {
+        if remove_fault {
+            fs::remove_dir_all(&old).unwrap();
+        }
+        drop(resume_probe);
+        applied.recv_timeout(TIMEOUT).unwrap();
+    };
+    if matches!(order, ProbeOrder::WorkerFirst { .. }) {
+        drop(resume_worker);
+        let completed = service.completion(&c);
+        assert_ready_delivery(&c, &completed, "90", Some(4));
+        if let Some((delivered, resume)) = hold_c {
+            delivered.recv_timeout(TIMEOUT).unwrap();
+            finish_probe();
+            // A later selection may still run ahead of A. A fresh B must
+            // wait until its old receipt has been settled against the old cache.
+            service.submit(&c, "90", 5);
+            service.submit(&b, "67", 2);
+            drop(resume);
+            let newer = service.completion(&c);
+            assert_ready_delivery(&c, &newer, "90", Some(5));
+        } else {
+            assert_quiet(&b_started);
+            finish_probe();
+        }
+    } else {
+        finish_probe();
+        drop(resume_worker);
+        let completed = service.completion(&c);
+        assert_ready_delivery(&c, &completed, "90", Some(4));
+    }
+    let successor = service.completion(&a);
+    assert_eq!(successor.outcome, ServiceJobOutcome::Reused);
+    assert_ready_delivery(&a, &successor, "78", None);
+    if remove_fault {
+        service.delivered(&b, "56", 1, Some(&old));
+        b_started.recv_timeout(TIMEOUT).unwrap();
+        drop(run_b);
+        service.expect_render(&b);
+        service.delivered(&b, "67", 2, None);
+    } else {
+        drop(run_b);
+        let completed = service.completion(&b);
+        assert_eq!(completed.outcome, ServiceJobOutcome::Reused);
+        assert_ready_delivery(&b, &completed, "56", Some(1));
+    }
+    assert_quiet(&service.completed);
+}
+
+native_test! {
+    fn batch_successor_keeps_its_arrival_order_when_the_active_subscriber_withdraws_during_probe() {
+        check_batch_successor_order(ProbeOrder::ProbeFirst);
+    }
+}
+
+native_test! {
+    fn an_unresolved_batch_successor_allows_newer_work_and_holds_older_work() {
+        for removed in [false, true] {
+            check_batch_successor_order(ProbeOrder::WorkerFirst { removed });
+        }
     }
 }
