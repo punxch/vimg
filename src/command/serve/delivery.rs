@@ -143,8 +143,12 @@ impl Admission {
             if self.latest
                 && matches!(status, DeliveryStatus::Accepted)
                 && let Some(sender) = &self.job.yazi_id
+                && let Some(previous) = state.deliveries.get_mut(sender)
+                && matches!(previous.status, DeliveryStatus::Accepted)
             {
-                state.deliveries.remove(sender);
+                // An unnumbered selection takes over the live preview. A frozen
+                // check still owns its numbered receipt until it resolves or is withdrawn.
+                previous.finish(DeliveryStatus::Cancelled);
             }
             return None;
         };

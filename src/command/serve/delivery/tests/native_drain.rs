@@ -1076,7 +1076,13 @@ fn assert_ready_delivery(
     );
 }
 
-fn check_legacy_f5_delivery(withdraw_during_check: bool) {
+enum LegacyF5Scenario {
+    CacheHitFirst,
+    WithdrawAfterReplacingProbe,
+    ReplayAfterDirectAdmission,
+}
+
+fn check_legacy_f5_delivery(scenario: LegacyF5Scenario) {
     let service = Service::new(&["serve"]);
     let warm = service.job("warm.avif");
     service.submit(&warm, "56", 1);
@@ -1109,23 +1115,31 @@ fn check_legacy_f5_delivery(withdraw_during_check: bool) {
     service.submit(&warm, "56", 16);
     checking.recv_timeout(TIMEOUT).unwrap();
     let (probing, resume_probe, applied) = pause_probe(&old);
-    let (tx, rx) = mpsc::sync_channel(1);
-    receive(
-        &delivery_line(&warm, "56", 17, false),
-        &service.scheduler,
-        &Replies(tx),
-    )
-    .unwrap();
-    probing.recv_timeout(TIMEOUT).unwrap();
-    legacy_refresh(&service.scheduler, &warm);
-    let cancelled = next_reply(&rx, "56", "gridthumb-delivery");
-    assert_eq!(cancelled["request_id"], 17);
-    assert_eq!(cancelled["status"], "cancelled");
-    service.cancel(&warm, "56", 17);
-    assert_eq!(
-        request(&service.scheduler, &warm, "56", 17, false),
-        "cancelled"
-    );
+    let direct_f5 = matches!(scenario, LegacyF5Scenario::ReplayAfterDirectAdmission);
+    let last_number = if direct_f5 {
+        legacy_refresh(&service.scheduler, &warm);
+        probing.recv_timeout(TIMEOUT).unwrap();
+        16
+    } else {
+        let (tx, rx) = mpsc::sync_channel(1);
+        receive(
+            &delivery_line(&warm, "56", 17, false),
+            &service.scheduler,
+            &Replies(tx),
+        )
+        .unwrap();
+        probing.recv_timeout(TIMEOUT).unwrap();
+        legacy_refresh(&service.scheduler, &warm);
+        let cancelled = next_reply(&rx, "56", "gridthumb-delivery");
+        assert_eq!(cancelled["request_id"], 17);
+        assert_eq!(cancelled["status"], "cancelled");
+        service.cancel(&warm, "56", 17);
+        assert_eq!(
+            request(&service.scheduler, &warm, "56", 17, false),
+            "cancelled"
+        );
+        17
+    };
 
     let (before_publish, publishing, resume_publish) = gate();
     service
@@ -1136,7 +1150,13 @@ fn check_legacy_f5_delivery(withdraw_during_check: bool) {
         .or_default()
         .before_publish = Some(before_publish);
     fs::remove_dir_all(&old).unwrap();
-    if withdraw_during_check {
+    if matches!(scenario, LegacyF5Scenario::CacheHitFirst) {
+        drop(resume_check);
+        let hit = service.completion(&warm);
+        assert_eq!(hit.outcome, ServiceJobOutcome::Reused);
+        assert_ready_delivery(&warm, &hit, "56", Some(16));
+        drop(resume_probe);
+    } else {
         drop(resume_probe);
         applied.recv_timeout(TIMEOUT).unwrap();
         // Recovery froze #16 and admitted the legacy F5. Withdraw #16
@@ -1148,21 +1168,26 @@ fn check_legacy_f5_delivery(withdraw_during_check: bool) {
             .insert(warm.cache.clone(), frozen);
         drop(resume_check);
         validating.recv_timeout(TIMEOUT).unwrap();
+        if direct_f5 {
+            service.submit(&warm, "56", 16);
+        }
         service.cancel(&warm, "56", 16);
         assert_eq!(
             request(&service.scheduler, &warm, "56", 16, false),
             "cancelled"
         );
         drop(finish_validation);
-    } else {
-        drop(resume_check);
-        let hit = service.completion(&warm);
-        assert_eq!(hit.outcome, ServiceJobOutcome::Reused);
-        assert_ready_delivery(&warm, &hit, "56", Some(16));
-        drop(resume_probe);
     }
     service.expect_render(&warm);
     publishing.recv_timeout(TIMEOUT).unwrap();
+    if direct_f5 {
+        // A duplicate withdrawal after validation must leave the publishing F5 alone.
+        service.cancel(&warm, "56", 16);
+        assert_eq!(
+            request(&service.scheduler, &warm, "56", 16, false),
+            "cancelled"
+        );
+    }
     assert_quiet(&service.completed);
     let [staged]: [PathBuf; 1] = service.temporary_outputs().try_into().unwrap();
     let encoded = fs::read(&staged).unwrap();
@@ -1201,7 +1226,7 @@ fn check_legacy_f5_delivery(withdraw_during_check: bool) {
     });
     assert_eq!(notifications, 1);
     assert_eq!(
-        request(&service.scheduler, &warm, "56", 17, false),
+        request(&service.scheduler, &warm, "56", last_number, false),
         "cancelled"
     );
     assert_quiet(&service.rendered);
@@ -1210,13 +1235,19 @@ fn check_legacy_f5_delivery(withdraw_during_check: bool) {
 
 native_test! {
     fn legacy_f5_replacing_a_probe_preserves_the_number_of_the_cache_hit() {
-        check_legacy_f5_delivery(false);
+        check_legacy_f5_delivery(LegacyF5Scenario::CacheHitFirst);
     }
 }
 
 native_test! {
     fn withdrawing_the_frozen_cache_hit_after_legacy_f5_admission_only_delivers_the_refresh() {
-        check_legacy_f5_delivery(true);
+        check_legacy_f5_delivery(LegacyF5Scenario::WithdrawAfterReplacingProbe);
+    }
+}
+
+native_test! {
+    fn direct_legacy_f5_preserves_the_frozen_delivery_for_replay_and_withdrawal() {
+        check_legacy_f5_delivery(LegacyF5Scenario::ReplayAfterDirectAdmission);
     }
 }
 

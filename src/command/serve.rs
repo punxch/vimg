@@ -618,6 +618,10 @@ impl Scheduler {
             }
             return;
         }
+        let current_preview = state
+            .previews
+            .get(id)
+            .is_some_and(|current| current == cache);
         #[cfg(all(windows, feature = "in-process-decode"))]
         if state.withdraw_cache_check(id, cache, request_id) && request_id.is_some() {
             // A newer selection may already own this sender's preview at the same path.
@@ -632,24 +636,26 @@ impl Scheduler {
                 return;
             }
         }
-        let delivery = state.deliveries.get_mut(id).filter(|d| d.cache == cache);
-        if request_id.is_some() && request_id != delivery.as_ref().map(|d| d.number) {
-            return;
-        }
-        if let Some(delivery) = delivery {
-            match &delivery.status {
-                DeliveryStatus::Accepted | DeliveryStatus::Ready | DeliveryStatus::Busy => {
+        // A legacy cancellation of the live preview goes straight to withdraw_interest.
+        // A numbered cancellation can address a receipt that no longer owns that preview.
+        if request_id.is_some() || !current_preview {
+            let delivery = state.deliveries.get_mut(id).filter(|d| d.cache == cache);
+            if request_id.is_some() && request_id != delivery.as_ref().map(|d| d.number) {
+                return;
+            }
+            if let Some(delivery) = delivery
+                && !matches!(delivery.status, DeliveryStatus::Accepted)
+            {
+                if matches!(
+                    delivery.status,
+                    DeliveryStatus::Ready | DeliveryStatus::Busy
+                ) {
                     delivery.finish(DeliveryStatus::Cancelled);
                 }
-                _ => {}
+                return;
             }
         }
-        // A delayed cancellation for an older preview cannot cancel its successor.
-        let interrupt = if state
-            .previews
-            .get(id)
-            .is_some_and(|current| current == cache)
-        {
+        let interrupt = if current_preview {
             state.withdraw_interest(id)
         } else {
             None
@@ -802,7 +808,11 @@ impl QueueState {
             .deliveries
             .get_mut(sender)
             .filter(|d| d.cache == cache && matches!(d.status, DeliveryStatus::CheckingCache));
-        let Some(number) = request_id.or_else(|| current.as_ref().map(|d| d.number)) else {
+        let Some(number) = request_id.or_else(|| {
+            // An unnumbered cancel targets the live selection if there is one.
+            let record = current.as_ref()?;
+            (!self.previews.contains_key(sender)).then_some(record.number)
+        }) else {
             return false;
         };
         if !self
