@@ -64,6 +64,10 @@ impl Delivery {
         self.status = status;
         self.updated = Instant::now();
     }
+
+    fn retain_for_replay(&self) -> bool {
+        self.status.pending() || self.updated.elapsed() < Duration::from_secs(300)
+    }
 }
 
 enum RequestMatch {
@@ -95,7 +99,10 @@ impl Admission {
     ) -> Option<(SubmitResult, Option<DeliveryStatus>)> {
         let (number, _) = self.delivery.as_ref()?;
         let sender = self.job.yazi_id.as_ref().unwrap();
-        let recorded = state.deliveries.get_mut(sender);
+        let recorded = state
+            .rejected_deliveries
+            .get_mut(sender)
+            .or_else(|| state.deliveries.get_mut(sender));
         let last = recorded.as_deref().map(|d| (d.number, d.cache.as_path()));
         #[cfg(all(windows, feature = "in-process-decode"))]
         let probing = state
@@ -134,17 +141,27 @@ impl Admission {
     ) -> Option<Receipt> {
         let Some((number, replies)) = self.delivery.take() else {
             if self.latest
+                && matches!(status, DeliveryStatus::Accepted)
                 && let Some(sender) = &self.job.yazi_id
             {
                 state.deliveries.remove(sender);
             }
             return None;
         };
-        state.deliveries.retain(|_, record| {
-            record.status.pending() || record.updated.elapsed() < Duration::from_secs(300)
-        });
+        state
+            .deliveries
+            .retain(|_, record| record.retain_for_replay());
+        state
+            .rejected_deliveries
+            .retain(|_, record| record.retain_for_replay());
         let sender = self.job.yazi_id.as_ref().unwrap();
-        state.deliveries.insert(
+        let records = if matches!(status, DeliveryStatus::Accepted) {
+            state.rejected_deliveries.remove(sender);
+            &mut state.deliveries
+        } else {
+            &mut state.rejected_deliveries
+        };
+        records.insert(
             sender.clone(),
             Delivery {
                 number,

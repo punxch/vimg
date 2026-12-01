@@ -89,16 +89,6 @@ impl std::error::Error for CleanupFailure {}
 
 impl CleanupFailure {
     fn temporary_removed(&self) -> bool {
-        #[cfg(test)]
-        {
-            let gate = testing::RECOVERY_PROBES
-                .lock()
-                .unwrap()
-                .remove(&self.temporary);
-            if let Some(gate) = gate {
-                gate.wait();
-            }
-        }
         fs::symlink_metadata(&self.temporary).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     }
 }
@@ -186,8 +176,15 @@ impl NativeDrain {
                     match task {
                         CleanupTask::Finish(key, tail) => worker.finish(&key, tail),
                         CleanupTask::Probe(generation) => {
-                            let removed = generation.get().unwrap().temporary_removed();
+                            let fault = generation.get().unwrap();
+                            #[cfg(test)]
+                            let applied = testing::pause_recovery_probe(&fault.temporary);
+                            let removed = fault.temporary_removed();
                             finish_probe(generation, removed);
+                            #[cfg(test)]
+                            if let Some(applied) = applied {
+                                let _ = applied.send(());
+                            }
                         }
                     }
                 }
@@ -287,7 +284,7 @@ pub(super) mod testing {
     use std::{
         cell::RefCell,
         collections::HashMap,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{Arc, LazyLock, Mutex, mpsc},
     };
 
@@ -298,8 +295,19 @@ pub(super) mod testing {
 
     pub static CACHE_CHECKS: LazyLock<Mutex<HashMap<PathBuf, Gate>>> =
         LazyLock::new(Mutex::default);
-    pub static RECOVERY_PROBES: LazyLock<Mutex<HashMap<PathBuf, Gate>>> =
+    pub struct ProbeGate {
+        pub before_check: Gate,
+        pub applied: mpsc::Sender<()>,
+    }
+
+    pub static RECOVERY_PROBES: LazyLock<Mutex<HashMap<PathBuf, ProbeGate>>> =
         LazyLock::new(Mutex::default);
+
+    pub fn pause_recovery_probe(temporary: &Path) -> Option<mpsc::Sender<()>> {
+        let probe = RECOVERY_PROBES.lock().unwrap().remove(temporary)?;
+        probe.before_check.wait();
+        Some(probe.applied)
+    }
 
     impl Gate {
         pub fn wait(self) {

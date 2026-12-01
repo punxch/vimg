@@ -28,6 +28,19 @@ fn gate() -> (Gate, mpsc::Receiver<()>, mpsc::Sender<()>) {
     )
 }
 
+fn pause_probe(temporary: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>, mpsc::Receiver<()>) {
+    let (before_check, checking, resume) = gate();
+    let (applied, done) = mpsc::channel();
+    testing::RECOVERY_PROBES.lock().unwrap().insert(
+        temporary.to_owned(),
+        testing::ProbeGate {
+            before_check,
+            applied,
+        },
+    );
+    (checking, resume, done)
+}
+
 #[derive(Default)]
 struct Hooks {
     before_job: Option<Gate>,
@@ -695,8 +708,7 @@ native_test! {
         drop(allow_remove);
         service.delivered(&fault, "12", 2, Some(&old));
 
-        let (pause, probing, resume_probe) = gate();
-        testing::RECOVERY_PROBES.lock().unwrap().insert(old.clone(), pause);
+        let (probing, resume_probe, _) = pause_probe(&old);
         let (reader, mut writer) = pipe().unwrap();
         let scheduler = Arc::clone(&service.scheduler);
         let (tx, rx) = mpsc::sync_channel(8);
@@ -749,8 +761,7 @@ native_test! {
         drop(release);
         service.delivered(&fault, "12", 2, Some(&old));
 
-        let (pause, probing, resume_probe) = gate();
-        testing::RECOVERY_PROBES.lock().unwrap().insert(old.clone(), pause);
+        let (probing, resume_probe, _) = pause_probe(&old);
         let (tx, rx) = mpsc::sync_channel(3);
         let replies = Replies(tx);
         let send = |number, refresh| {
@@ -802,8 +813,7 @@ native_test! {
         service.submit(&fault, "12", 4);
         drop(release);
         service.delivered(&fault, "12", 4, Some(&current));
-        let (pause, probing, resume_probe) = gate();
-        testing::RECOVERY_PROBES.lock().unwrap().insert(current.clone(), pause);
+        let (probing, resume_probe, _) = pause_probe(&current);
         let (tx, rx) = mpsc::sync_channel(2);
         receive(&delivery_line(&fault, "12", 5, false), &service.scheduler, &Replies(tx)).unwrap();
         probing.recv_timeout(TIMEOUT).unwrap();
@@ -931,11 +941,7 @@ fn check_probe_queue_order(full: bool) {
     entered.recv_timeout(TIMEOUT).unwrap();
 
     let first = service.job("first.avif");
-    let (pause, probing, resume_probe) = gate();
-    testing::RECOVERY_PROBES
-        .lock()
-        .unwrap()
-        .insert(old.clone(), pause);
+    let (probing, resume_probe, _) = pause_probe(&old);
     let (tx, rx) = mpsc::sync_channel(2);
     receive(
         &delivery_line(&first, "56", 3, false),
@@ -1015,8 +1021,7 @@ native_test! {
         drop(release);
         service.delivered(&fault, "12", 2, Some(&old));
 
-        let (pause, probing, resume_probe) = gate();
-        testing::RECOVERY_PROBES.lock().unwrap().insert(old.clone(), pause);
+        let (probing, resume_probe, _) = pause_probe(&old);
         let refresh = serde_json::json!({"file": warm.file, "cache": warm.cache, "latest": true, "refresh": true});
         submit_dds_message(&format!("{REQUEST_EVENT},0,34,{refresh}"), &service.scheduler).unwrap();
         probing.recv_timeout(TIMEOUT).unwrap();
@@ -1038,5 +1043,127 @@ native_test! {
             assert_eq!(reply["status"], status);
         }
         assert_quiet(&service.rendered);
+    }
+}
+
+fn assert_ready_delivery(
+    job: &Job,
+    result: &ServiceCompletion,
+    receiver: &str,
+    number: Option<u64>,
+) {
+    let mut expected = serde_json::json!({"file": job.file, "cache": job.cache});
+    if let Some(number) = number {
+        expected["request_id"] = number.into();
+        expected["session"] = session().into();
+    }
+    let mut sent = Vec::new();
+    notify_yazi(job, result, |id, event, body| {
+        sent.push((
+            id.to_owned(),
+            event.to_owned(),
+            serde_json::from_str::<serde_json::Value>(body)?,
+        ));
+        Ok(())
+    });
+    assert_eq!(
+        sent,
+        [(
+            receiver.to_owned(),
+            "gridthumb-avif-ready".to_owned(),
+            expected
+        )]
+    );
+}
+
+native_test! {
+    fn legacy_f5_replacing_a_probe_preserves_the_number_of_the_cache_hit() {
+        let service = Service::new(&["serve"]);
+        let warm = service.job("warm.avif");
+        service.submit(&warm, "56", 1);
+        service.expect_render(&warm);
+        service.delivered(&warm, "56", 1, None);
+        service.discard_finished_windows(&warm);
+        let fault = service.job("fault.avif");
+        let (old, release) = service.obstruct_cleanup(&fault, 1);
+        service.submit(&fault, "12", 2);
+        drop(release);
+        service.delivered(&fault, "12", 2, Some(&old));
+
+        let (check, checking, resume_check) = gate();
+        testing::CACHE_CHECKS.lock().unwrap().insert(warm.cache.clone(), check);
+        service.submit(&warm, "56", 16);
+        checking.recv_timeout(TIMEOUT).unwrap();
+        let (probing, resume_probe, _) = pause_probe(&old);
+        let (tx, rx) = mpsc::sync_channel(1);
+        receive(&delivery_line(&warm, "56", 17, false), &service.scheduler, &Replies(tx)).unwrap();
+        probing.recv_timeout(TIMEOUT).unwrap();
+        legacy_refresh(&service.scheduler, &warm);
+        let cancelled = next_reply(&rx, "56", "gridthumb-delivery");
+        assert_eq!(cancelled["request_id"], 17);
+        assert_eq!(cancelled["status"], "cancelled");
+        service.cancel(&warm, "56", 17);
+        assert_eq!(request(&service.scheduler, &warm, "56", 17, false), "cancelled");
+
+        drop(resume_check);
+        let hit = service.completion(&warm);
+        assert_eq!(hit.outcome, ServiceJobOutcome::Reused);
+        assert_ready_delivery(&warm, &hit, "56", Some(16));
+
+        let (before_publish, publishing, resume_publish) = gate();
+        service.hooks.lock().unwrap().entry(warm.cache.clone()).or_default().before_publish = Some(before_publish);
+        fs::remove_dir_all(&old).unwrap();
+        drop(resume_probe);
+        service.expect_render(&warm);
+        publishing.recv_timeout(TIMEOUT).unwrap();
+        assert_quiet(&service.completed);
+        drop(resume_publish);
+        let fresh = service.completion(&warm);
+        assert_eq!(fresh.outcome, ServiceJobOutcome::Published);
+        assert_ready_delivery(&warm, &fresh, "56", None);
+        assert_eq!(request(&service.scheduler, &warm, "56", 17, false), "cancelled");
+        assert_quiet(&service.rendered);
+    }
+}
+
+native_test! {
+    fn batch_successor_keeps_its_arrival_order_when_the_active_subscriber_withdraws_during_probe() {
+        let service = Service::new(&["serve"]);
+        let a = service.job("a.avif");
+        let b = service.job("b.avif");
+        let c = service.job("c.avif");
+        for (job, number) in [(&a, 1), (&b, 2), (&c, 3)] {
+            service.submit(job, "90", number);
+            service.expect_render(job);
+            service.delivered(job, "90", number, None);
+            service.discard_finished_windows(job);
+        }
+        let fault = service.job("fault.avif");
+        let (old, release) = service.obstruct_cleanup(&fault, 1);
+        service.submit(&fault, "12", 2);
+        drop(release);
+        service.delivered(&fault, "12", 2, Some(&old));
+
+        let (started, resume_worker) = service.pause_before_job(&a);
+        service.submit(&a, "34", 16);
+        started.recv_timeout(TIMEOUT).unwrap();
+        service.submit(&b, "56", 1);
+        let (probing, resume_probe, applied) = pause_probe(&old);
+        let batch = serde_json::json!({"cache": a.cache, "file": a.file});
+        submit_dds_message(&format!("{REQUEST_EVENT},0,78,{batch}"), &service.scheduler).unwrap();
+        probing.recv_timeout(TIMEOUT).unwrap();
+        service.submit(&c, "90", 4);
+        service.cancel(&a, "34", 16);
+        assert_eq!(request(&service.scheduler, &a, "34", 16, false), "cancelled");
+        drop(resume_probe);
+        // Keep the original A on the worker until the probe has admitted its successor.
+        applied.recv_timeout(TIMEOUT).unwrap();
+        drop(resume_worker);
+        for (job, receiver, number) in [(&c, "90", Some(4)), (&a, "78", None), (&b, "56", Some(1))] {
+            let completed = service.completion(job);
+            assert_eq!(completed.outcome, ServiceJobOutcome::Reused);
+            assert_ready_delivery(job, &completed, receiver, number);
+        }
+        assert_quiet(&service.completed);
     }
 }

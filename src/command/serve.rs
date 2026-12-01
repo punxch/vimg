@@ -197,6 +197,9 @@ struct QueueState {
     native_drain: Option<NativeService>,
     #[cfg(all(windows, feature = "in-process-decode"))]
     cleanup_waiters: VecDeque<CleanupWaiters>,
+    // A rejected arrival can be newer than the sender's still-running delivery.
+    // Keep its replay receipt separate from the identity used at completion.
+    rejected_deliveries: HashMap<String, Delivery>,
     deliveries: HashMap<String, Delivery>,
     // Reserved cache keys in DDS arrival order, including a request awaiting a probe.
     admission_order: VecDeque<PathBuf>,
@@ -402,8 +405,7 @@ impl Scheduler {
                 .get(id)
                 .is_some_and(|cache| cache != &job.cache)
         {
-            let previous = state.previews.remove(id).unwrap();
-            remove_orphaned_preview(state, &previous)
+            state.withdraw_interest(id)
         } else {
             None
         }
@@ -465,17 +467,23 @@ impl Scheduler {
             false
         };
 
-        if !state.reserve(&admission.job, admission.latest, displaced) {
+        if !state.reserve(&admission.job.cache, displaced) {
             let receipt = admission.record(state, DeliveryStatus::Busy);
             return (SubmitResult::Busy, receipt);
         }
         #[cfg(all(windows, feature = "in-process-decode"))]
-        if let Some(native) = &mut state.native_drain
-            && (replacing_pending
+        let awaiting_probe = state.native_drain.as_ref().is_some_and(|native| {
+            replacing_pending
                 || (!native.probing
                     && native.failure.get().is_some()
-                    && native.drain.request_probe(&native.failure)))
-        {
+                    && native.drain.request_probe(&native.failure))
+        });
+        #[cfg(not(all(windows, feature = "in-process-decode")))]
+        let awaiting_probe = false;
+        state.prioritize_arrival(&admission, awaiting_probe);
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        if awaiting_probe {
+            let native = state.native_drain.as_mut().unwrap();
             native.probing = true;
             native.pending = Some(admission);
             return (SubmitResult::Probing, None);
@@ -559,10 +567,7 @@ impl Scheduler {
             })
         {
             let mut pending = native.pending.take().unwrap();
-            let interrupt = state
-                .previews
-                .remove(id)
-                .and_then(|previous| remove_orphaned_preview(&mut state, &previous));
+            let interrupt = state.withdraw_interest(id);
             state.release_if_idle(cache);
             let receipt = pending.record(&mut state, DeliveryStatus::Cancelled);
             drop(state);
@@ -573,6 +578,15 @@ impl Scheduler {
                 handle.interrupt();
             }
             return;
+        }
+        if let Some(rejected) = state.rejected_deliveries.get_mut(id)
+            && rejected.cache == cache
+            && request_id.is_none_or(|n| n == rejected.number)
+        {
+            rejected.finish(DeliveryStatus::Cancelled);
+            if request_id.is_some() {
+                return;
+            }
         }
         let delivery = state.deliveries.get_mut(id).filter(|d| d.cache == cache);
         if request_id.is_some() && request_id != delivery.as_ref().map(|d| d.number) {
@@ -597,8 +611,7 @@ impl Scheduler {
             .get(id)
             .is_some_and(|current| current == cache)
         {
-            state.previews.remove(id);
-            remove_orphaned_preview(&mut state, cache)
+            state.withdraw_interest(id)
         } else {
             None
         };
@@ -694,21 +707,45 @@ impl Scheduler {
 }
 
 impl QueueState {
-    fn reserve(&mut self, job: &Job, latest: bool, _displaced: &mut Option<Receipt>) -> bool {
-        let cache = job.cache.as_path();
-        if let Some(index) = self.admission_order.iter().position(|key| key == cache) {
-            // A first successor of an active job also joins the waiting queue
-            // at the time it is requested, including an unnumbered batch F5.
-            if latest
-                || (self
-                    .active
-                    .get(cache)
-                    .is_some_and(|active| active.needs_successor(job))
-                    && !self.reruns.contains_key(cache))
+    fn prioritize_arrival(&mut self, admission: &Admission, awaiting_probe: bool) {
+        let cache = &admission.job.cache;
+        if self.admission_order.back() == Some(cache) {
+            return;
+        }
+        if !admission.latest {
+            let Some(active) = self.active.get(cache) else {
+                return;
+            };
+            // Even an ordinary batch request may need a successor if the
+            // active job loses its last subscriber while the probe is running.
+            if self.reruns.contains_key(cache)
+                || (!awaiting_probe && !active.needs_successor(&admission.job))
             {
-                let key = self.admission_order.remove(index).unwrap();
-                self.admission_order.push_back(key);
+                return;
             }
+            #[cfg(all(windows, feature = "in-process-decode"))]
+            if self
+                .native_drain
+                .as_ref()
+                .and_then(|native| native.pending.as_ref())
+                .is_some_and(|earlier| {
+                    earlier.job.cache == *cache && active.needs_successor(&earlier.job)
+                })
+            {
+                return;
+            }
+        }
+        let index = self
+            .admission_order
+            .iter()
+            .position(|key| key == cache)
+            .unwrap();
+        let reserved = self.admission_order.remove(index).unwrap();
+        self.admission_order.push_back(reserved);
+    }
+
+    fn reserve(&mut self, cache: &Path, _displaced: &mut Option<Receipt>) -> bool {
+        if self.admission_order.iter().any(|key| key == cache) {
             return true;
         }
 
@@ -798,6 +835,29 @@ impl QueueState {
         recipients
     }
 
+    fn withdraw_interest(&mut self, id: &str) -> Option<PreviewInterrupts> {
+        let cache = self.previews.remove(id)?;
+        if let Some(delivery) = self.deliveries.get_mut(id)
+            && delivery.cache == cache
+            && matches!(delivery.status, DeliveryStatus::Accepted)
+        {
+            delivery.finish(DeliveryStatus::Cancelled);
+        }
+        if self.subscribers.contains_key(&cache)
+            || self.previews.values().any(|current| current == &cache)
+        {
+            return None;
+        }
+        self.queued.remove(&cache);
+        self.release_if_idle(&cache);
+        self.reruns.remove(&cache);
+        let active = self.active.get(&cache)?;
+        if active.retired {
+            return None;
+        }
+        active.run.cancel()
+    }
+
     #[cfg(all(windows, feature = "in-process-decode"))]
     fn freeze_cleanup_waiters(&mut self, fault: &CleanupFailure) {
         let error: Arc<str> = fault.to_string().into();
@@ -834,22 +894,6 @@ impl QueueState {
             }
         }
     }
-}
-
-fn remove_orphaned_preview(state: &mut QueueState, cache: &Path) -> Option<PreviewInterrupts> {
-    if state.subscribers.contains_key(cache)
-        || state.previews.values().any(|current| current == cache)
-    {
-        return None;
-    }
-    state.queued.remove(cache);
-    state.release_if_idle(cache);
-    state.reruns.remove(cache);
-    let active = state.active.get(cache)?;
-    if active.retired {
-        return None;
-    }
-    active.run.cancel()
 }
 
 fn add_subscriber(state: &mut QueueState, job: &Job, latest: bool) {
