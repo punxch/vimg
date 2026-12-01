@@ -10,7 +10,11 @@ local function reset()
     output = { status = { success = true, code = 0 }, stdout = "json" }
 end
 reset()
-Url = function(value) return value end
+Url = function(value)
+    if not value:match("%.stage%-%d+$") then return value end
+    return setmetatable({ join = function(_, name) return value .. "/" .. name end },
+        { __tostring = function() return value end })
+end
 Err = function(...) return string.format(...) end
 cx = { active = { current = { hovered = { url = "a video.mkv" } } } }
 rt = { preview = {max_width=600,max_height=900,image_quality=75} }
@@ -25,6 +29,31 @@ fs = { cha = function(path)
     if path == "a video.mkv" then return {len=123,mtime=1000} end
     if path == "cache" and image then return {len=12} end
 end }
+local stages, pending, payload, paused, reject_replace = {}, {}, nil, false, false
+fs.create = function(kind, path)
+    assert(kind == "dir")
+    path = tostring(path)
+    if stages[path] then return false, {kind = "AlreadyExists"} end
+    stages[path] = true
+    return true
+end
+fs.write = function(path, bytes)
+    assert(not pending[path], "two writers opened the same temporary file")
+    pending[path] = bytes
+    if paused then coroutine.yield(path) end
+    return true
+end
+fs.rename = function(path, target)
+    assert(target == "cache" and pending[path])
+    if image and reject_replace then return false, {kind = "PermissionDenied"} end
+    image, pending[path] = pending[path], nil
+    return true
+end
+fs.remove = function(kind, path)
+    assert(kind == "dir_all" and stages[tostring(path)])
+    stages[tostring(path)], pending[path:join("preview.jpg")] = nil, nil
+    return true
+end
 ps = { pub_to = function(_, _, body) sent = body end }
 Command = function(name)
     local command = { name = name, args = {} }
@@ -34,10 +63,19 @@ Command = function(name)
         return self
     end
     function command:output()
+        if self.name == "ffmpeg" or self.name:match("[/\\]ffmpeg%.exe$") then
+            assert(self.args[#self.args] == "pipe:1")
+            return { status = {success=true}, stdout = payload or "JPEG" }
+        end
         if output and output.status.success and meta and meta.preview_written then image = true end
         return output
     end
-    function command:status() image = true; return {success=true,code=0} end
+    function command:status()
+        -- image2's atomic_writing mode derives its temporary name from the target.
+        if paused then coroutine.yield(self.args[#self.args] .. ".tmp") end
+        image = payload or "JPEG"
+        return {success=true, code=0}
+    end
     return command
 end
 local plugin = dofile(arg[1] or "gridthumb.yazi/main.lua")
@@ -108,3 +146,34 @@ assert(plugin:preload(job) and calls[#calls].name == ffmpeg)
 assert(plugin.list_meta(job.file.url, "format=duration") and calls[#calls].name == ffprobe)
 fs.cha = stat
 assert(plugin.list_meta(job.file.url, "format=duration") and calls[#calls].name == "ffprobe")
+
+-- Two independent plugin instances share only the cache filesystem. Suspend
+-- each after its private write and let the second publisher finish first.
+for _, reject in ipairs({false, true}) do
+    reset()
+    original.preview_written = false
+    reject_replace, paused = reject, true
+    local function window()
+        local instance = dofile(arg[1] or "gridthumb.yazi/main.lua")
+        return coroutine.create(function()
+            local ok, err = instance:preload(job)
+            assert(ok and not err)
+        end)
+    end
+    local a, b, window_a, window_b = window(), window(), {}, {}
+    local function resume(task, owner, bytes)
+        state, payload = owner, bytes
+        local ok, value = coroutine.resume(task)
+        assert(ok, value)
+        return value
+    end
+    local first = resume(a, window_a, "JPEG-A")
+    local second = resume(b, window_b, "JPEG-B")
+    assert(first and second and first ~= second and not image)
+    resume(b, window_b)
+    assert(image == "JPEG-B" and pending[first] == "JPEG-A")
+    resume(a, window_a)
+    assert(coroutine.status(a) == "dead" and coroutine.status(b) == "dead")
+    assert(image == (reject and "JPEG-B" or "JPEG-A"))
+    assert(not next(stages) and not next(pending))
+end

@@ -3,11 +3,13 @@
 -- and the observable helper/display/DDS events are shared between jobs.
 local path = arg[1] or "gridthumb.yazi/main.lua"
 local state, files, calls, shown, requests, probes, active
+local callable = true
 local function scope(parent)
     local s = { parent = parent }
     function s:child() return scope(self) end
     function s:cancel() self.stopped = true end
     function s:cancelled() return self.stopped or (self.parent and self.parent:cancelled()) end
+    if not callable then return s end
     return setmetatable(s, { __call = function(self)
         while not self:cancelled() do coroutine.yield() end
     end })
@@ -102,6 +104,38 @@ for _, owner in ipairs({"peek", "preload"}) do
     assert(not first.err and not second.err)
     assert(#calls == 1 and probes == 0 and #shown == 1 and #requests == 1)
 end
+
+-- Released 26.9.1 has child/cancelled but no clone or callable scope.
+-- Also exercise intermediate runtimes where one of the two operations fails.
+local clone, sleep = ya.clone, ya.sleep
+for _, capability in ipairs({"no clone", "clone rejects scopes", "clone only"}) do
+    reset()
+    callable = false
+    ya.clone = nil
+    if capability == "clone rejects scopes" then ya.clone = function() error("unsupported scope") end end
+    if capability == "clone only" then ya.clone = clone end
+    ya.sleep = function(delay) if delay > 0 then coroutine.yield() end end
+    local source = file("release.mkv", 1000)
+    local owner = start("preload", source)
+    local foreground = start("peek", source)
+    step(foreground)
+    assert(#calls == 1 and #shown == 0 and #requests == 0)
+    finish(owner)
+    finish(foreground)
+    assert(owner.ok and #calls == 1 and probes == 0)
+    assert(#shown == 1 and shown[1] == "release.mkv.1000.0" and #requests == 1)
+end
+-- v26.9.1 drops the suspended owner VM without cancelling its root scope.
+reset()
+local release_file = file("abandoned.mkv", 1000)
+local dropped = start("preload", release_file)
+local waiting_peek = start("peek", release_file)
+assert(#calls == 1)
+dropped = nil
+collectgarbage("collect")
+finish(waiting_peek)
+assert(#calls == 2 and #requests == 1 and shown[1] == "abandoned.mkv.1000.0")
+callable, ya.clone, ya.sleep = true, clone, sleep
 
 -- Dropping the owner VM does not run its Lua cleanup. A surviving job must
 -- acquire the same cold JPEG without a timeout or a second selection.

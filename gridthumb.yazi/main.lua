@@ -471,7 +471,7 @@ end
 -- ya.file_cache includes the source URL, stat signature and scroll position.
 -- Keep only overlapping preparations in the shared Yazi VM. A child scope
 -- wakes the followers even if Yazi drops the owner's VM inside Command:output().
-local join_still = ya.sync(function(state, key, ticket)
+local join_still = ya.sync(function(state, key, ticket, caller)
 	state.preparing = state.preparing or {}
 	state.still_waiters = state.still_waiters or {}
 	for k, v in pairs(state.preparing) do
@@ -482,6 +482,7 @@ local join_still = ya.sync(function(state, key, ticket)
 	end
 	if ticket then
 		local waiter = state.still_waiters[ticket]
+		if waiter and not waiter.work.done:cancelled() then return ticket, false end
 		state.still_waiters[ticket] = nil
 		if waiter and waiter.work.result then return nil, nil, waiter.work.result end
 	end
@@ -489,10 +490,12 @@ local join_still = ya.sync(function(state, key, ticket)
 	state.still_ticket = (state.still_ticket or 0) + 1
 	local id, work = state.still_ticket, state.preparing[key]
 	if work then
-		state.still_waiters[id] = { scope = rt.scope(), work = work }
-		return id, ya.clone(work.done)
+		state.still_waiters[id] = { scope = caller, work = work }
+		local cloned, signal = pcall(ya.clone, work.done)
+		return id, cloned and signal or false
 	end
-	state.preparing[key] = { id = id, done = rt.scope():child() }
+	-- Older Yazi does not propagate the caller's scope into a sync block.
+	state.preparing[key] = { id = id, done = caller:child() }
 	return id
 end)
 
@@ -503,6 +506,32 @@ local complete_still = ya.sync(function(state, key, id, result)
 	state.preparing[key] = nil
 	work.done:cancel()
 end)
+
+-- Reserve a private directory on the cache volume. Two Yazi processes may
+-- finish the same frame together, and neither may touch the other's staging file.
+local function publish_fallback_jpeg(cache, jpeg)
+	if #jpeg == 0 then return false, Err("FFmpeg produced an empty JPEG") end
+	local index, directory = 0, nil
+	repeat
+		index = index + 1
+		directory = Url(("%s.stage-%d"):format(tostring(cache), index))
+		local created, err = fs.create("dir", directory)
+		if created then break end
+		if not err or err.kind ~= "AlreadyExists" then return false, err end
+	until false
+	local temporary = directory:join("preview.jpg")
+	local ok, err = fs.write(temporary, jpeg)
+	if ok then
+		ok, err = fs.rename(temporary, cache)
+		if not ok then
+			local winner = file_stat(cache)
+			if winner and winner.len > 0 then ok, err = true, nil end
+		end
+	end
+	local removed, cleanup_err = fs.remove("dir_all", directory)
+	if not removed then return false, cleanup_err end
+	return ok, err
+end
 
 local function prepare_jpeg(self, job, cache)
 	local cha = file_stat(cache)
@@ -549,36 +578,42 @@ local function prepare_jpeg(self, job, cache)
 		end
 
 		-- stylua: ignore
-		local status, err = cmd:arg({
+		local output, err = cmd:arg({
 			"-vframes", 1, "-threads:v", 1,
 			"-q:v", 31 - math.floor(rt.preview.image_quality * 0.3),
 			"-vf", string.format("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear", rt.preview.max_width, rt.preview.max_height),
-			"-f", "image2", "-atomic_writing", "1",
-			"-y", tostring(cache),
-		}):status()
+			"-c:v", "mjpeg", "-f", "image2pipe", "pipe:1",
+		}):output()
 
-		if not status then
+		if not output then
 			return true, Err("Failed to start `ffmpeg`, error: %s", err)
-		elseif not status.success then
-			return false, Err("`ffmpeg` exited with error code: %s", status.code)
+		elseif not output.status.success then
+			return false, Err("`ffmpeg` exited with error code: %s", output.status.code)
 		end
+		local ok, publish_err = publish_fallback_jpeg(cache, output.stdout)
+		if not ok then return false, publish_err end
 	end
 
 	return true, nil, result
 end
 
+-- v26.9.1 can drop the preview VM without cancelling rt.scope(). Keep a
+-- child alive in that VM and wake its dependents when the VM is destroyed.
+local scope_guard = { __gc = function(guard) guard.scope:cancel() end }
 local function shared_jpeg(self, job, cache)
 	if not rt or not rt.scope then return prepare_jpeg(self, job, cache) end
+	local guard = setmetatable({ scope = rt.scope():child() }, scope_guard)
 	local key, ticket = tostring(cache), nil
 	while true do
 		local done, result
-		ticket, done, result = join_still(key, ticket)
+		ticket, done, result = join_still(key, ticket, guard.scope:child())
 		if result then
 			-- A concurrent refresh may have removed the JPEG since publication.
 			local cha = file_stat(cache)
 			if result.limit or (cha and cha.len > 0) then return not result.limit, nil, result end
-		elseif done then
-			done()
+		elseif done ~= nil then
+			-- v26.9.1 scopes expose cancelled() but cannot be cloned or awaited.
+			if not done or not pcall(done) then ya.sleep(0.010) end
 		else
 			local ran, ok, err, prepared = pcall(prepare_jpeg, self, job, cache)
 			complete_still(key, ticket, prepared)
