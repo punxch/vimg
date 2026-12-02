@@ -364,20 +364,7 @@ function M:start_service(token)
 	ya.notify { title = "gridthumb", content = "Preview service did not respond: " .. executable .. "; check gridthumb and ya versions/PATH", level = "error", timeout = 8 }
 end
 
---- Bind `plugin gridthumb refresh` to a key in keymap.toml.
-function M:entry(job)
-	if job.args[1] == "start" then
-		return self:start_service(tonumber(job.args[2]))
-	elseif job.args[1] == "watch" then
-		local token = tonumber(job.args[2])
-		while true do
-			local delay = watch_delivery(token)
-			if not delay then return end
-			ya.sleep(delay)
-		end
-	elseif job.args[1] ~= "refresh" then
-		return
-	end
+local function refresh_preview(self)
 	local target = refresh_target()
 	if not target then
 		return
@@ -510,7 +497,6 @@ end)
 -- Reserve a private directory on the cache volume. Two Yazi processes may
 -- finish the same frame together, and neither may touch the other's staging file.
 local function publish_fallback_jpeg(cache, jpeg)
-	if #jpeg == 0 then return false, Err("FFmpeg produced an empty JPEG") end
 	local index, directory = 0, nil
 	repeat
 		index = index + 1
@@ -529,8 +515,87 @@ local function publish_fallback_jpeg(cache, jpeg)
 		end
 	end
 	local removed, cleanup_err = fs.remove("dir_all", directory)
-	if not removed then return false, cleanup_err end
+	if not removed then
+		ya.err(("[gridthumb] Cannot remove JPEG staging directory %s: %s"):format(tostring(directory), tostring(cleanup_err)))
+	end
 	return ok, err
+end
+
+-- v26.9.1 can drop the preview VM without cancelling rt.scope().
+local scope_guard = { __gc = function(guard) guard.scope:cancel() end }
+
+local queue_jpeg_publication = ya.sync(function(state, cache, jpeg, caller)
+	state.jpeg_publications = state.jpeg_publications or {}
+	-- Runtimes without a job scope cannot report that a result was abandoned.
+	local now = now_seconds()
+	for id, publication in pairs(state.jpeg_publications) do
+		if publication.ok ~= nil and ((publication.caller and publication.caller:cancelled())
+			or (publication.finished and now - publication.finished > 60)) then
+			state.jpeg_publications[id] = nil
+		end
+	end
+	state.jpeg_publication_id = (state.jpeg_publication_id or 0) + 1
+	local id = state.jpeg_publication_id
+	state.jpeg_publications[id] = { cache = cache, jpeg = jpeg, caller = caller }
+	-- Dispatch without the caller's scope. The filesystem transaction runs
+	-- in the main plugin VM even if a hover change destroys the waiter.
+	ya.emit("plugin", { "gridthumb", "publish-jpeg " .. id, mode = "sync" })
+	return id
+end)
+
+local jpeg_publication_result = ya.sync(function(state, id)
+	local publication = state.jpeg_publications[id]
+	if not publication then return false, "JPEG publication result expired" end
+	if publication.ok == nil then return end
+	state.jpeg_publications[id] = nil
+	return publication.ok, publication.message
+end)
+
+--- Bind `plugin gridthumb refresh` to a key in keymap.toml.
+function M:entry(job)
+	if job.args[1] == "start" then
+		return self:start_service(tonumber(job.args[2]))
+	elseif job.args[1] == "watch" then
+		local token = tonumber(job.args[2])
+		while true do
+			local delay = watch_delivery(token)
+			if not delay then return end
+			ya.sleep(delay)
+		end
+	elseif job.args[1] == "publish-jpeg" then
+		local id = tonumber(job.args[2])
+		local publication = self.jpeg_publications and self.jpeg_publications[id]
+		if not publication or not publication.jpeg then return end
+		local jpeg = publication.jpeg
+		publication.jpeg = nil
+		ya.async(function()
+			local ran, ok, err = pcall(publish_fallback_jpeg, Url(publication.cache), jpeg)
+			if publication.caller and publication.caller:cancelled() then
+				self.jpeg_publications[id] = nil
+			else
+				if not ran then ok, err = false, ok end
+				publication.ok, publication.message = ok, err and tostring(err)
+				if not publication.caller then publication.finished = now_seconds() end
+			end
+		end)
+	elseif job.args[1] == "refresh" then
+		return refresh_preview(self)
+	end
+end
+
+local function await_jpeg_publication(cache, jpeg)
+	if #jpeg == 0 then return false, Err("FFmpeg produced an empty JPEG") end
+	local guard = rt.scope and setmetatable({ scope = rt.scope():child() }, scope_guard)
+	local id = queue_jpeg_publication(tostring(cache), jpeg, guard and guard.scope:child() or nil)
+	while true do
+		local ok, message = jpeg_publication_result(id)
+		if ok ~= nil then
+			if guard then guard.scope:cancel() end
+			if ok then return true end
+			return false, Err("%s", message)
+		end
+		ya.sleep(0.010)
+	end
 end
 
 local function prepare_jpeg(self, job, cache)
@@ -590,16 +655,13 @@ local function prepare_jpeg(self, job, cache)
 		elseif not output.status.success then
 			return false, Err("`ffmpeg` exited with error code: %s", output.status.code)
 		end
-		local ok, publish_err = publish_fallback_jpeg(cache, output.stdout)
+		local ok, publish_err = await_jpeg_publication(cache, output.stdout)
 		if not ok then return false, publish_err end
 	end
 
 	return true, nil, result
 end
 
--- v26.9.1 can drop the preview VM without cancelling rt.scope(). Keep a
--- child alive in that VM and wake its dependents when the VM is destroyed.
-local scope_guard = { __gc = function(guard) guard.scope:cancel() end }
 local function shared_jpeg(self, job, cache)
 	if not rt or not rt.scope then return prepare_jpeg(self, job, cache) end
 	local guard = setmetatable({ scope = rt.scope():child() }, scope_guard)

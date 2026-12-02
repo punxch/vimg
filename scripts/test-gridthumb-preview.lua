@@ -1,6 +1,6 @@
 -- Run with: lua scripts/test-gridthumb-preview.lua
 -- Exercise the combined helper, per-file fallback, cache reuse and DDS metadata.
-local state, calls, meta, output, image, events, sent
+local state, calls, meta, output, image, events, sent, shown, widget_error, logs
 local original = { format = { duration = "12.500000" }, streams = {
     { codec_type = "video", codec_name = "h264", width = 1920, height = 1080,
       time_base = "1/1000", disposition = { attached_pic = 0 } },
@@ -8,6 +8,7 @@ local original = { format = { duration = "12.500000" }, streams = {
 local function reset()
     state, calls, meta, image, events, sent = {}, {}, original, false, {}, nil
     output = { status = { success = true, code = 0 }, stdout = "json" }
+    shown, widget_error, logs = false, nil, {}
 end
 reset()
 Url = function(value)
@@ -17,19 +18,47 @@ Url = function(value)
 end
 Err = function(...) return string.format(...) end
 cx = { active = { current = { hovered = { url = "a video.mkv" } } } }
-rt = { preview = {max_width=600,max_height=900,image_quality=75} }
+rt = { preview = {max_width=600,max_height=900,image_quality=75,image_delay=0} }
+local plugin_path = arg[1] or "gridthumb.yazi/main.lua"
+local jobs, paused = {}, false
 ya = {
     sync = function(fn) return function(...) return fn(state, ...) end end,
     json_decode = function() return meta end,
     file_cache = function() return "cache" end,
     dbg = function() end,
-    emit = function(name, args) events[#events+1] = {name, args} end,
+    err = function(message) logs[#logs+1] = message end,
+    sleep = function(delay) if paused and delay > 0 then coroutine.yield() end end,
+    time = function() return 1 end,
+    image_show = function(cache)
+        assert(cache == "cache" and image)
+        shown = true
+        return true
+    end,
+    preview_widget = function(_, err) widget_error = err end,
+    async = function(fn)
+        local task = coroutine.create(fn)
+        if paused then
+            jobs[state] = task
+        else
+            assert(coroutine.resume(task))
+        end
+    end,
+    emit = function(name, args)
+        if name ~= "plugin" then
+            events[#events+1] = {name, args}
+            return
+        end
+        assert(args[1] == "gridthumb" and args.mode == "sync")
+        local id = assert(args[2]:match("^publish%-jpeg (%d+)$"))
+        local worker = dofile(plugin_path)
+        worker.entry(state, { args = {"publish-jpeg", id} })
+    end,
 }
 fs = { cha = function(path)
     if path == "a video.mkv" then return {len=123,mtime=1000} end
     if path == "cache" and image then return {len=12} end
 end }
-local stages, pending, payload, paused, reject_replace = {}, {}, nil, false, false
+local stages, pending, payload, reject_replace, reject_cleanup = {}, {}, nil, false, false
 fs.create = function(kind, path)
     assert(kind == "dir")
     path = tostring(path)
@@ -51,6 +80,7 @@ fs.rename = function(path, target)
 end
 fs.remove = function(kind, path)
     assert(kind == "dir_all" and stages[tostring(path)])
+    if reject_cleanup then return false, "PermissionDenied" end
     stages[tostring(path)], pending[path:join("preview.jpg")] = nil, nil
     return true
 end
@@ -78,7 +108,7 @@ Command = function(name)
     end
     return command
 end
-local plugin = dofile(arg[1] or "gridthumb.yazi/main.lua")
+local plugin = dofile(plugin_path)
 local probes = 0
 plugin.list_preview_meta = function() probes = probes+1; return original end
 local job = { file = {url="a video.mkv"}, skip=0 }
@@ -149,31 +179,67 @@ assert(plugin.list_meta(job.file.url, "format=duration") and calls[#calls].name 
 
 -- Two independent plugin instances share only the cache filesystem. Suspend
 -- each after its private write and let the second publisher finish first.
+local function resume(task, owner, bytes)
+    state, payload = owner, bytes
+    local ok, value = coroutine.resume(task)
+    assert(ok, value)
+    return value
+end
 for _, reject in ipairs({false, true}) do
     reset()
     original.preview_written = false
     reject_replace, paused = reject, true
     local function window()
-        local instance = dofile(arg[1] or "gridthumb.yazi/main.lua")
+        local instance = dofile(plugin_path)
         return coroutine.create(function()
             local ok, err = instance:preload(job)
             assert(ok and not err)
         end)
     end
     local a, b, window_a, window_b = window(), window(), {}, {}
-    local function resume(task, owner, bytes)
-        state, payload = owner, bytes
-        local ok, value = coroutine.resume(task)
-        assert(ok, value)
-        return value
-    end
     local first = resume(a, window_a, "JPEG-A")
     local second = resume(b, window_b, "JPEG-B")
+    if jobs[window_a] then first = resume(jobs[window_a], window_a) end
+    if jobs[window_b] then second = resume(jobs[window_b], window_b) end
     assert(first and second and first ~= second and not image)
+    if jobs[window_b] then resume(jobs[window_b], window_b) end
     resume(b, window_b)
     assert(image == "JPEG-B" and pending[first] == "JPEG-A")
+    if jobs[window_a] then resume(jobs[window_a], window_a) end
     resume(a, window_a)
     assert(coroutine.status(a) == "dead" and coroutine.status(b) == "dead")
     assert(image == (reject and "JPEG-B" or "JPEG-A"))
     assert(not next(stages) and not next(pending))
 end
+
+-- Yazi can destroy the foreground coroutine while the write is pending.
+-- The publisher must finish and clean its own staging files after that.
+reset()
+local owner = state
+local peek = coroutine.create(function() plugin:peek(job) end)
+resume(peek, owner)
+local publisher = jobs[owner] or peek
+local temporary
+if publisher == peek then
+    temporary = next(pending)
+else
+    temporary = resume(publisher, owner)
+end
+assert(temporary and pending[temporary] and not image)
+assert(coroutine.close(peek))
+if publisher ~= peek then resume(publisher, owner) end
+assert(not next(stages) and not next(pending), "withdrawal left private JPEG staging files")
+assert(not shown and not sent)
+
+-- A cleanup error after rename must not replace the successful result.
+reset()
+paused, reject_cleanup = false, true
+local publish_request = ps.pub_to
+ps.pub_to = function(...)
+    assert(shown, "AVIF submitted before JPEG display")
+    publish_request(...)
+end
+plugin:peek(job)
+assert(image and shown and not widget_error and sent and sent.cache == "cache.avif")
+assert(#logs == 1 and logs[1]:find("PermissionDenied", 1, true))
+print("gridthumb fallback publication: independent windows, withdrawal and cleanup failure passed")
