@@ -139,7 +139,9 @@ class WindowsCounters:
 
 def measure(args, round_index, arm, counters):
     repetitions = getattr(args, 'jobs_per_process', 10)
-    env = {key: value for key, value in os.environ.items() if not key.startswith('GRIDTHUMB_')}
+    # Inherited experiments can disable cache reuse or override decoder thresholds.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(('GT_', 'GRIDTHUMB_'))}
     env.update(GT_BENCH_PACED='1', GT_BENCH_PROFILE='1', GT_BENCH_VIDEO=str(args.video))
     env['GT_BENCH_REPETITIONS'] = str(repetitions)
     if args.dll_dir:

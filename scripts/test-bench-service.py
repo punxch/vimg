@@ -1,8 +1,12 @@
 """Acceptance logic for the resident timing harness; no video or Windows API needed."""
 
 import importlib.util
+import os
 from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('bench_service', Path(__file__).with_name('bench-service.py'))
 bench = importlib.util.module_from_spec(spec)
@@ -13,6 +17,24 @@ def run(arm, renders, peak_mb=450):
     return dict(round=0, arm=arm, jobs=[
         dict(render=value, memory=None if peak_mb is None else
              dict(peak_ws_mib=peak_mb * 1000000 / 1048576)) for value in renders])
+
+
+class EnvironmentTests(unittest.TestCase):
+    def test_child_keeps_cache_and_default_preroll_threshold_despite_parent_overrides(self):
+        parent = dict(PATH='tools', GRIDTHUMB_DEBUG='1', GT_PROTO_PROBE='1',
+                      GT_BENCH_DT3_THRESHOLD='0', GT_SUBPROCESS_ENCODER='1',
+                      GT_BENCH_VIDEO='other.mkv', GT_BENCH_REPETITIONS='99')
+        with tempfile.TemporaryDirectory() as work, mock.patch.dict(os.environ, parent, clear=True):
+            args = SimpleNamespace(output_dir=Path(work), repo=Path(work), test_exe='test.exe',
+                                   video='sample.mkv', jobs_per_process=4, dll_dir='dlls')
+            # Inspect the actual launch boundary without requiring Windows counters or a video.
+            with mock.patch.object(bench.subprocess, 'Popen', side_effect=OSError('stop')) as launch:
+                with self.assertRaisesRegex(OSError, 'stop'):
+                    bench.measure(args, 0, 'fresh', None)
+            self.assertEqual(launch.call_args.kwargs['env'], dict(
+                PATH='dlls' + os.pathsep + 'tools', GT_BENCH_PACED='1', GT_BENCH_PROFILE='1',
+                GT_BENCH_VIDEO='sample.mkv', GT_BENCH_REPETITIONS='4'))
+            self.assertEqual(dict(os.environ), parent)
 
 
 class AcceptanceTests(unittest.TestCase):

@@ -4,6 +4,14 @@
 
 报告中的实验环境变量统一使用当前的 `GT_` 前缀。复现迁移前的提交时，请使用该提交定义的变量名。
 
+## 2026-12-18　服务基准隔离父进程的实验开关
+
+父进程同时设置 `GT_PROTO_PROBE=1` 和 `GT_BENCH_DT3_THRESHOLD=0`，用 Windows 原生 release 测试程序运行 `scripts/bench-service.py`，输入为 `sample/input.mkv`。在 `4cbc888` 上，首次重复请求触发 `repeat request rendered again`。修复后先过滤 `GT_` 和 `GRIDTHUMB_`，再写入基准所需的四个变量。立即运行和静置 1 秒的两个进程各渲染 4 次，8 次重复请求全部复用缓存，命中耗时中位数 **0.525 ms**。
+
+第二轮额外预设编码器、视频路径和重复次数。核对两个子进程启动环境，均只收到脚本设置的 `GT_BENCH_PACED`、`GT_BENCH_PROFILE`、`GT_BENCH_VIDEO` 和 `GT_BENCH_REPETITIONS`，解码线程切换沿用默认 6 秒门槛。8 次重复请求再次全部命中。两个进程均通过 1.3 秒和 512 MB 的预算检查，每个进程只有 3 个热样本，仅作功能验证。
+
+此次仅改动 Python 基准和测试。用同一 Windows 发布包复测固定 CLI，预热后六轮中位数 **1,086.4 ms**，上次为 1,076.6 ms。指定的 `vimg.exe~~` 缺失，沿用已核对哈希的 `D:\Apps\ffmpeg\vimg.exe`，三轮中位数 **2,240.2 ms**。各轮 AVIF 的 SHA-256 均与上次一致。
+
 ## 2026-12-18　环境变量统一使用 `GT_` 前缀
 
 迁移 25 个环境变量，涵盖编码器选择、解码探针、服务基准和选帧语料。读取端、脚本赋值、阈值诊断和测试环境清理同步更新。已有配置应使用新变量名，例如 `GT_SUBPROCESS_ENCODER=1`。
