@@ -15,7 +15,7 @@ def main():
     args = parser.parse_args()
     lua = args.lua.resolve(strict=True)
     scripts = Path(__file__).resolve().parent
-    env = {key: value for key, value in os.environ.items() if not key.startswith("VIMG_")}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GT_")}
     env["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
 
     with tempfile.TemporaryDirectory(prefix="gridthumb release ") as temporary:

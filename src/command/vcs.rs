@@ -341,7 +341,7 @@ impl Vcs {
             eprintln!("capture fallback: {unavailable}; skipping unavailable backend");
         }
         let mut attempt = selected.value;
-        if std::env::var("VIMG_PROTO_SKIP_ENCODE").is_ok_and(|value| value == "1") {
+        if std::env::var("GT_PROTO_SKIP_ENCODE").is_ok_and(|value| value == "1") {
             // Skip output publication; capture-only mode leaves no temp file.
             return Ok(());
         }
@@ -743,10 +743,10 @@ impl<'a> GridEncoder<'a> {
         defer_native: bool,
     ) -> Result<Self, command::CaptureAttemptError> {
         #[cfg(test)]
-        let defer_native = defer_native && std::env::var_os("VIMG_BENCH_EAGER_ENCODER").is_none();
+        let defer_native = defer_native && std::env::var_os("GT_BENCH_EAGER_ENCODER").is_none();
         if cfg!(feature = "in-process-decode")
             && defer_native
-            && std::env::var_os("VIMG_SUBPROCESS_ENCODER").is_none()
+            && std::env::var_os("GT_SUBPROCESS_ENCODER").is_none()
             && is_in_process_preview_profile(vcs, is_jpg, is_webp)
         {
             // Native seek preroll holds full-resolution decoder buffers. Wait
@@ -771,7 +771,7 @@ impl<'a> GridEncoder<'a> {
         is_webp: bool,
     ) -> Result<Self, command::CaptureAttemptError> {
         #[cfg(feature = "in-process-decode")]
-        if std::env::var_os("VIMG_SUBPROCESS_ENCODER").is_none()
+        if std::env::var_os("GT_SUBPROCESS_ENCODER").is_none()
             && is_in_process_preview_profile(vcs, is_jpg, is_webp)
         {
             // The in-process encoder is verified byte-identical only for the
@@ -951,10 +951,10 @@ fn run_vcs_attempt<'run>(
         "Encoding {}",
         sh_escape_filename(&temp_output.path)
     ));
-    // Prototype bisection (hwaccel-dt branch): VIMG_PROTO_SKIP_ENCODE=1 runs
+    // Prototype bisection (hwaccel-dt branch): GT_PROTO_SKIP_ENCODE=1 runs
     // the capture (decode) stage only, consuming frames without creating the
     // SVT encoder, to attribute per-job working-set retention.
-    if std::env::var("VIMG_PROTO_SKIP_ENCODE").is_ok_and(|value| value == "1") {
+    if std::env::var("GT_PROTO_SKIP_ENCODE").is_ok_and(|value| value == "1") {
         let mut drained = StreamTimings::default();
         loop {
             context

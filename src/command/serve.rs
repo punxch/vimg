@@ -1111,7 +1111,7 @@ impl Serve {
                 self.capture_backend,
                 command::CaptureBackendPolicy::Auto | command::CaptureBackendPolicy::Libav
             )
-            && std::env::var_os("VIMG_SUBPROCESS_ENCODER").is_none()
+            && std::env::var_os("GT_SUBPROCESS_ENCODER").is_none()
             && let Err(error) = scheduler.enable_native_drain()
         {
             eprintln!("[serve] Using synchronous encoder cleanup: {error}");
@@ -1298,7 +1298,7 @@ fn worker(
             },
             || publish_manifest(&job, capture_backend),
         );
-        if std::env::var("VIMG_PROTO_MI_STATS").is_ok_and(|value| value == "1") {
+        if std::env::var("GT_PROTO_MI_STATS").is_ok_and(|value| value == "1") {
             report_mi_stats();
         }
         if completion.outcome == ServiceJobOutcome::Reused {
@@ -1508,7 +1508,7 @@ fn cache_is_current(job: &Job, backend: command::CaptureBackendPolicy) -> bool {
 }
 
 fn prototype_run() -> bool {
-    std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("VIMG_PROTO_"))
+    std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("GT_PROTO_"))
 }
 
 fn publish_manifest(job: &Job, backend: command::CaptureBackendPolicy) -> anyhow::Result<()> {
@@ -1665,11 +1665,11 @@ fn vcs_for_job(
         capture_width: None,
         capture_height: Some(160),
         args: command::Extract {
-            number: std::env::var("VIMG_PROTO_CAPTURES")
+            number: std::env::var("GT_PROTO_CAPTURES")
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(9),
-            ignore_start: std::env::var("VIMG_PROTO_IGNORE_START")
+            ignore_start: std::env::var("GT_PROTO_IGNORE_START")
                 .ok()
                 .and_then(|value| value.parse::<f32>().ok())
                 .map(command::DurationOrPercent::Seconds)
@@ -2581,7 +2581,7 @@ mod tests {
 
     #[cfg(feature = "in-process-decode")]
     fn configure_benchmark_cpu_policy() -> Serve {
-        let cpu_policy = std::env::var("VIMG_BENCH_CPU_POLICY").unwrap_or_else(|_| "auto".into());
+        let cpu_policy = std::env::var("GT_BENCH_CPU_POLICY").unwrap_or_else(|_| "auto".into());
         let mut args = vec![
             "serve",
             "--capture-backend",
@@ -2589,7 +2589,7 @@ mod tests {
             "--cpu-policy",
             &cpu_policy,
         ];
-        let jobs = std::env::var("VIMG_BENCH_BATCH_WORKERS").ok();
+        let jobs = std::env::var("GT_BENCH_BATCH_WORKERS").ok();
         if let Some(jobs) = &jobs {
             args.extend(["--jobs", jobs]);
         }
@@ -2639,7 +2639,7 @@ mod tests {
         configure_benchmark_cpu_policy();
         let video = PathBuf::from("sample/input.mkv");
         let root = temporary_test_dir("service-parallel-benchmark");
-        let count = std::env::var("VIMG_BENCH_PARALLEL_JOBS")
+        let count = std::env::var("GT_BENCH_PARALLEL_JOBS")
             .ok()
             .map(|value| value.parse::<usize>().unwrap())
             .unwrap_or(4);
@@ -2688,11 +2688,11 @@ mod tests {
         };
 
         let service = configure_benchmark_cpu_policy();
-        let video = std::env::var_os("VIMG_BENCH_VIDEO")
+        let video = std::env::var_os("GT_BENCH_VIDEO")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("sample/input.mkv"));
         let root = temporary_test_dir("service-queue-benchmark");
-        let count = std::env::var("VIMG_BENCH_BATCH_JOBS")
+        let count = std::env::var("GT_BENCH_BATCH_JOBS")
             .unwrap_or_else(|_| "10".into())
             .parse::<usize>()
             .unwrap();
@@ -2779,7 +2779,7 @@ mod tests {
             .find(|(cache, _)| cache == &jobs.last().unwrap().cache)
             .unwrap()
             .1;
-        let reference = std::env::var_os("VIMG_BENCH_REFERENCE_AVIF")
+        let reference = std::env::var_os("GT_BENCH_REFERENCE_AVIF")
             .map(|path| fs::read(path).unwrap())
             .unwrap_or_else(|| fs::read(&jobs[0].cache).unwrap());
         for job in jobs {
@@ -2806,7 +2806,7 @@ mod tests {
     #[test]
     #[ignore = "measures ten real preview jobs in one process; requires sample/input.mkv"]
     fn repeated_service_jobs_and_cache_hits() {
-        let video = std::env::var_os("VIMG_BENCH_VIDEO")
+        let video = std::env::var_os("GT_BENCH_VIDEO")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("sample/input.mkv"));
         let root = temporary_test_dir("service-warm-benchmark");
@@ -2828,11 +2828,11 @@ mod tests {
             ready: Condvar::new(),
         };
         let mut reference = None;
-        let paced = std::env::var_os("VIMG_BENCH_PACED").is_some();
+        let paced = std::env::var_os("GT_BENCH_PACED").is_some();
         if paced {
             println!("[service-bench] ready");
         }
-        let repetitions = std::env::var("VIMG_BENCH_REPETITIONS")
+        let repetitions = std::env::var("GT_BENCH_REPETITIONS")
             .ok()
             .map(|value| value.parse::<usize>().unwrap())
             .unwrap_or(10);
@@ -2859,7 +2859,7 @@ mod tests {
                 &active,
                 policy,
                 |backend, _| {
-                    if std::env::var_os("VIMG_BENCH_PROFILE").is_some() {
+                    if std::env::var_os("GT_BENCH_PROFILE").is_some() {
                         let mut vcs = vcs_for_job(
                             &active.file,
                             &active.cache,

@@ -191,9 +191,9 @@ record_authority hevc-444 "$corpus_dir/hevc-444.mkv"
 expect_authority_failure corrupt-container "$corpus_dir/corrupt-container.mkv"
 expect_authority_failure truncated-container "$corpus_dir/truncated-container.mkv"
 
-VIMG_FRAME_SELECTION_ORIGINAL="$input" \
-VIMG_FRAME_SELECTION_CORPUS="$corpus_dir" \
+GT_FRAME_SELECTION_ORIGINAL="$input" \
+GT_FRAME_SELECTION_CORPUS="$corpus_dir" \
   cargo test ffmpeg_corpus_matches_shared_schedule -- --ignored --nocapture
 
-VIMG_HARDWARE_BOUNDARY_CORPUS="$corpus_dir" \
+GT_HARDWARE_BOUNDARY_CORPUS="$corpus_dir" \
   cargo test hardware_boundary_corpus_records_ffmpeg_authority -- --ignored --nocapture

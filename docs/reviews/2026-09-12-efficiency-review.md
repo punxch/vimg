@@ -47,7 +47,7 @@
 0.84s CPU 直接换算为 0.84s wall 收益。结合 `recv` 的忙循环，它足以支持
 优先测试事件唤醒。多核 CPU 时间不能与 wall 相加。
 
-另运行三次现有 `VIMG_PROTO_PROBE=1`。最慢 cap7 的中间一次分解：
+另运行三次解码探针。当前版本通过 `GT_PROTO_PROBE=1` 开启此探针。最慢 cap7 的中间一次分解：
 open 26.8ms、seek 28.8ms、decoder/filter setup 3.2ms、send_packet 923.5ms、
 receive 1.1ms、emit 66.5ms，总计 1.0968s。该次 profile：
 first_grid 0.916s、首 grid 前接收 241 帧、join 32ms、encoder_write 14ms、

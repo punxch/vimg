@@ -308,10 +308,10 @@ macro_rules! native_test {
     (fn $name:ident() $body:block) => {
         #[test]
         fn $name() {
-            if std::env::var_os("VIMG_SUBPROCESS_ENCODER").is_some() {
+            if std::env::var_os("GT_SUBPROCESS_ENCODER").is_some() {
                 let full = concat!(module_path!(), "::", stringify!($name));
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .env_remove("VIMG_SUBPROCESS_ENCODER")
+                    .env_remove("GT_SUBPROCESS_ENCODER")
                     .args(["--exact", full.split_once("::").unwrap().1])
                     .output()
                     .unwrap();

@@ -29,7 +29,7 @@ const NONREF_RECOVERY_MARGIN_S: f64 = 0.125;
 // ---------------------------------------------------------------------------
 // Temporary prototype layer (hwaccel-dt branch): native parser + shared
 // hardware device (D3D11VA / D3D12VA / CUDA) with counting probes, thread
-// control and RGB/PTS dumps. Inert unless VIMG_PROTO_* env vars are set.
+// control and RGB/PTS dumps. Inert unless GT_PROTO_* env vars are set.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,16 +86,16 @@ impl Default for ProtoConfig {
 
 fn proto_config() -> ProtoConfig {
     let mut config = ProtoConfig::default();
-    if let Ok(value) = std::env::var("VIMG_PROTO_HWACCEL") {
+    if let Ok(value) = std::env::var("GT_PROTO_HWACCEL") {
         config.hwaccel = Some(match value.to_ascii_lowercase().as_str() {
             "d3d11va" => ProtoHw::D3d11Va,
             "d3d12va" => ProtoHw::D3d12Va,
             "cuda" => ProtoHw::Cuda,
-            other => panic!("VIMG_PROTO_HWACCEL must be d3d11va, d3d12va or cuda, got {other}"),
+            other => panic!("GT_PROTO_HWACCEL must be d3d11va, d3d12va or cuda, got {other}"),
         });
     }
-    config.probe = std::env::var("VIMG_PROTO_PROBE").is_ok_and(|value| value == "1");
-    config.dump_dir = std::env::var_os("VIMG_PROTO_DUMP_DIR").map(PathBuf::from);
+    config.probe = std::env::var("GT_PROTO_PROBE").is_ok_and(|value| value == "1");
+    config.dump_dir = std::env::var_os("GT_PROTO_DUMP_DIR").map(PathBuf::from);
     if config.dump_dir.is_some() {
         config.probe = true;
     }
@@ -610,7 +610,7 @@ fn decode_capture(request: DecodeRequest<'_>) -> anyhow::Result<CaptureMetrics> 
     let seek_s = seek_started.elapsed().as_secs_f64();
     // Prototype bisection: demux-only mode (open + seek + drain ~250 video
     // packets, never create a decoder) to attribute the per-job leak.
-    if std::env::var("VIMG_PROTO_NO_DECODE").is_ok_and(|value| value == "1") {
+    if std::env::var("GT_PROTO_NO_DECODE").is_ok_and(|value| value == "1") {
         let mut packets_seen = 0;
         for (packet_stream, _) in input.packets() {
             if packet_stream.index() == stream_index {
@@ -664,7 +664,7 @@ fn decode_capture(request: DecodeRequest<'_>) -> anyhow::Result<CaptureMetrics> 
             let threshold = LONG_PREROLL_THRESHOLD_S;
             // Ignored service benchmarks compare policies in one test binary.
             #[cfg(test)]
-            let threshold = std::env::var("VIMG_BENCH_DT3_THRESHOLD")
+            let threshold = std::env::var("GT_BENCH_DT3_THRESHOLD")
                 .ok()
                 .and_then(|value| value.parse::<f64>().ok())
                 .filter(|value| value.is_finite() && *value >= 0.0)
@@ -674,8 +674,8 @@ fn decode_capture(request: DecodeRequest<'_>) -> anyhow::Result<CaptureMetrics> 
             } else {
                 DECODER_THREADS
             };
-            // Prototype knob: force decoder thread count (VIMG_PROTO_DT).
-            let threads = std::env::var("VIMG_PROTO_DT")
+            // Prototype knob: force decoder thread count (GT_PROTO_DT).
+            let threads = std::env::var("GT_PROTO_DT")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(threads);
@@ -861,9 +861,9 @@ fn open_proto_decoder(
             }
             Ok(context.decoder().open_as(codec)?.video()?)
         };
-    // Prototype knob: VIMG_PROTO_THREAD_KIND=frame|slice|none overrides the
+    // Prototype knob: GT_PROTO_THREAD_KIND=frame|slice|none overrides the
     // frame-threading default (slice threading + hwaccel compatibility check).
-    let thread_kind = std::env::var("VIMG_PROTO_THREAD_KIND").ok();
+    let thread_kind = std::env::var("GT_PROTO_THREAD_KIND").ok();
     let (kind, count) = match thread_kind.as_deref() {
         Some("none") => (threading::Type::None, 0),
         Some("slice") => (threading::Type::Slice, threads.max(2)),

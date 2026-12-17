@@ -747,10 +747,10 @@ mod tests {
     #[test]
     #[ignore = "requires FFmpeg and the generated H.264/HEVC corpus"]
     fn ffmpeg_corpus_matches_shared_schedule() {
-        let original = std::env::var_os("VIMG_FRAME_SELECTION_ORIGINAL")
-            .expect("VIMG_FRAME_SELECTION_ORIGINAL must name the representative input");
-        let corpus_dir = std::env::var_os("VIMG_FRAME_SELECTION_CORPUS")
-            .expect("VIMG_FRAME_SELECTION_CORPUS must name the generated corpus directory");
+        let original = std::env::var_os("GT_FRAME_SELECTION_ORIGINAL")
+            .expect("GT_FRAME_SELECTION_ORIGINAL must name the representative input");
+        let corpus_dir = std::env::var_os("GT_FRAME_SELECTION_CORPUS")
+            .expect("GT_FRAME_SELECTION_CORPUS must name the generated corpus directory");
         let corpus_dir = Path::new(&corpus_dir);
         let cases = [
             ("original", PathBuf::from(original)),
@@ -786,8 +786,8 @@ mod tests {
     #[test]
     #[ignore = "requires FFmpeg and the generated hardware-boundary corpus"]
     fn hardware_boundary_corpus_records_ffmpeg_authority() {
-        let corpus_dir = std::env::var_os("VIMG_HARDWARE_BOUNDARY_CORPUS")
-            .expect("VIMG_HARDWARE_BOUNDARY_CORPUS must name the generated corpus directory");
+        let corpus_dir = std::env::var_os("GT_HARDWARE_BOUNDARY_CORPUS")
+            .expect("GT_HARDWARE_BOUNDARY_CORPUS must name the generated corpus directory");
 
         verify_hardware_boundary_corpus(Path::new(&corpus_dir)).unwrap();
     }

@@ -140,8 +140,8 @@ class WindowsCounters:
 def measure(args, round_index, arm, counters):
     repetitions = getattr(args, 'jobs_per_process', 10)
     env = {key: value for key, value in os.environ.items() if not key.startswith('GRIDTHUMB_')}
-    env.update(VIMG_BENCH_PACED='1', VIMG_BENCH_PROFILE='1', VIMG_BENCH_VIDEO=str(args.video))
-    env['VIMG_BENCH_REPETITIONS'] = str(repetitions)
+    env.update(GT_BENCH_PACED='1', GT_BENCH_PROFILE='1', GT_BENCH_VIDEO=str(args.video))
+    env['GT_BENCH_REPETITIONS'] = str(repetitions)
     if args.dll_dir:
         env['PATH'] = str(args.dll_dir) + os.pathsep + env.get('PATH', '')
     log_path = args.output_dir / f'{round_index}-{arm}.log'
