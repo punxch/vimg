@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU8, Ordering},
@@ -311,7 +311,11 @@ impl Vcs {
             authority_manifest: authority_manifest.as_deref(),
             spinner: &spinner,
             out_parent,
-            file_prefix: &file_prefix,
+            file_prefix: if self.args.local_only {
+                "grid"
+            } else {
+                &file_prefix
+            },
             suffix,
             is_jpg,
             is_webp,
@@ -850,6 +854,23 @@ struct AttemptEncoder {
 }
 
 impl AttemptEncoder {
+    fn write_static_jpeg(
+        &mut self,
+        grid: image::RgbImage,
+        control: &PreviewRun,
+    ) -> anyhow::Result<()> {
+        let child = self.child.as_mut().context("JPEG encoder closed")?;
+        let mut input = child.stdin.take().context("JPEG encoder has no input")?;
+        crate::process::preview_pipe(
+            child,
+            || control.is_cancelled(),
+            move || {
+                std::io::Write::write_all(&mut input, grid.as_raw())?;
+                Ok(())
+            },
+        )
+    }
+
     fn new(child: Child) -> Self {
         Self {
             child: Some(child),
@@ -1049,7 +1070,7 @@ fn spawn_attempt_encoder(
     is_jpg: bool,
     is_webp: bool,
 ) -> anyhow::Result<Child> {
-    let mut command = Command::new(crate::ffmpeg_tools::executable("ffmpeg"));
+    let mut command = crate::process::ffmpeg_command("ffmpeg", vcs.args.local_only);
     if is_jpg {
         command
             .arg2("-f", "rawvideo")
@@ -1227,7 +1248,16 @@ fn write_stream_frames(
                 .map_err(command::CaptureAttemptError::fatal)?;
         }
         let write_started = profile.then(Instant::now);
-        encoder.write_grid(grid)?;
+        if plan.local_only
+            && context.is_jpg
+            && let GridEncoder::Subprocess(output) = encoder
+        {
+            output
+                .write_static_jpeg(grid, context.control)
+                .map_err(command::CaptureAttemptError::fatal)?;
+        } else {
+            encoder.write_grid(grid)?;
+        }
         if let Some(write_started) = write_started {
             timings.encoder_write += write_started.elapsed();
         }
@@ -1241,6 +1271,8 @@ mod tests {
     use clap::Parser;
     #[cfg(all(target_os = "macos", feature = "in-process-decode"))]
     use std::cell::RefCell;
+    #[cfg(windows)]
+    use std::process::Command;
 
     #[cfg(feature = "in-process-decode")]
     command::encode::native_test! {

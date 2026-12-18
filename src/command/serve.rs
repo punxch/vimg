@@ -2,6 +2,7 @@
 use super::native_drain::{CleanupFailure, FailureGeneration, NativeDrain};
 use super::vcs::{PreviewInterrupts, PreviewRun};
 mod delivery;
+mod rpc;
 use crate::command;
 use anyhow::{Context, ensure};
 use delivery::{Delivery, DeliveryStatus, Receipt, Replies};
@@ -27,9 +28,18 @@ const MAX_JOBS: usize = 10;
 // remain readable by the plugin, but are not sufficient for server reuse.
 const CACHE_PROFILE: &str = "vimg-preview-3x3-h160-n9-f30-crf30-v1";
 
-/// Run as a service, receiving gridthumb jobs from Yazi DDS.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq)]
+enum Transport {
+    Dds,
+    Http,
+}
+
+/// Receive preview jobs from Yazi DDS or a local RustyFiles session.
 #[derive(clap::Parser, Debug)]
 pub struct Serve {
+    /// HTTP uses a private stdin handshake and a fixed single-worker JPEG profile.
+    #[arg(long, value_enum, default_value = "dds")]
+    transport: Transport,
     /// Yazi CLI executable, matching the version of the running Yazi.
     #[arg(long, default_value = "ya")]
     pub ya: PathBuf,
@@ -1075,6 +1085,9 @@ fn add_subscriber(state: &mut QueueState, job: &Job, latest: bool) {
 
 impl Serve {
     pub fn run(self) -> anyhow::Result<()> {
+        if self.transport == Transport::Http {
+            return rpc::run();
+        }
         let Some(_instance) = super::service_instance::acquire()
             .context("Cannot acquire the gridthumb preview service instance lock")?
         else {
@@ -1665,6 +1678,7 @@ fn vcs_for_job(
         capture_width: None,
         capture_height: Some(160),
         args: command::Extract {
+            local_only: false,
             number: std::env::var("GT_PROTO_CAPTURES")
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())

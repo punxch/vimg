@@ -24,6 +24,7 @@ const fn effective_concurrency(requested: usize, capture_count: usize) -> usize 
 
 /// Normalized shared inputs for one Capture attempt.
 pub(crate) struct CapturePlan {
+    pub(super) local_only: bool,
     #[cfg_attr(
         not(test),
         allow(
@@ -124,6 +125,7 @@ impl CapturePlan {
 
         let concurrency = effective_concurrency(extract.threads, windows.len());
         Ok(Self {
+            local_only: extract.local_only,
             media,
             schedules,
             video: extract.video.clone(),
@@ -705,7 +707,6 @@ struct FfmpegCaptureAttempt {
 }
 
 impl CaptureAttempt for FfmpegCaptureAttempt {
-    #[cfg(windows)]
     fn interrupt_handle(&self) -> Option<Arc<dyn CaptureInterrupt>> {
         Some(self.inner.interrupt_handle())
     }
@@ -966,6 +967,7 @@ mod tests {
 
     fn preview_extract(video: impl Into<PathBuf>) -> Extract {
         Extract {
+            local_only: false,
             number: 9,
             ignore_start: DurationOrPercent::Seconds(0.0),
             ignore_end: DurationOrPercent::Seconds(0.0),

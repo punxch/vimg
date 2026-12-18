@@ -1,5 +1,56 @@
 use std::{borrow::Cow, ffi::OsStr, sync::Arc};
 
+pub(crate) fn ffmpeg_command(name: &str, private: bool) -> std::process::Command {
+    let mut command = std::process::Command::new(crate::ffmpeg_tools::executable(name));
+    if private {
+        command
+            .env_remove("FFREPORT")
+            .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+    command
+}
+
+pub(crate) fn preview_pipe<T: Send>(
+    child: &mut std::process::Child,
+    cancelled: impl Fn() -> bool,
+    transfer: impl FnOnce() -> anyhow::Result<T> + Send,
+) -> anyhow::Result<T> {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    thread::scope(|scope| {
+        let pipe = scope.spawn(transfer);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            if cancelled() || Instant::now() >= deadline {
+                let _ = child.kill();
+                break child.wait()?;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error.into());
+                }
+            }
+        };
+        let result = pipe
+            .join()
+            .map_err(|_| anyhow::anyhow!("FFmpeg pipe stopped"))?;
+        anyhow::ensure!(status.success(), "preview process failed");
+        result
+    })
+}
+
 /// Signal the process referenced by the duplicated handle. Its owner still
 /// waits for exit before releasing the job's resources.
 #[cfg(windows)]

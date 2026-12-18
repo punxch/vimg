@@ -5,7 +5,7 @@ pub(super) fn acquire() -> io::Result<Option<File>> {
     lock(&std::env::temp_dir().join("vimg-preview-service.lock"))
 }
 
-fn lock(path: &Path) -> io::Result<Option<File>> {
+pub(super) fn lock(path: &Path) -> io::Result<Option<File>> {
     // Keep the file on disk: removing it on shutdown would let another process
     // lock a different file at the same path. The OS releases locks on exit,
     // including crashes, so an existing file is never a stale instance marker.

@@ -619,10 +619,13 @@ dependencies = [
  "humantime",
  "image",
  "indicatif",
+ "libc",
  "mimalloc",
  "rayon",
+ "serde",
  "serde_json",
  "shell-escape",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

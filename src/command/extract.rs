@@ -26,6 +26,9 @@ use std::{
 #[derive(clap::Parser, Debug, Clone)]
 #[group(skip)]
 pub struct Extract {
+    #[arg(skip)]
+    pub(super) local_only: bool,
+
     /// Number of equidistant points in the video to capture.
     #[arg(long, short)]
     pub number: u32,
@@ -250,7 +253,14 @@ impl Extract {
         let mut workers = Vec::with_capacity(process_count);
         let (frame_w, frame_h) = plan.frame_dimensions();
         let video = plan.video().to_path_buf();
-        let vfilter = plan.vfilter().map(str::to_owned);
+        let local_only = plan.local_only;
+        let vfilter = if local_only {
+            // FFmpeg scale=-1 can round to an odd width. The pipe expects the
+            // exact (even) dimensions materialized by the capture plan.
+            Some(format!("scale={frame_w}:{frame_h}:flags=bicubic"))
+        } else {
+            plan.vfilter().map(str::to_owned)
+        };
         for window in plan.windows().iter().copied() {
             let sender = sender.clone();
             let frame_barrier = Arc::clone(&frame_barrier);
@@ -261,6 +271,7 @@ impl Extract {
             workers.push(thread::spawn(move || {
                 if let Err(error) = Self::capture_pipe_stream(
                     PipeCapture {
+                        local_only,
                         window,
                         width: frame_w,
                         height: frame_h,
@@ -294,6 +305,7 @@ impl Extract {
         semaphore: &Semaphore,
     ) -> anyhow::Result<()> {
         let PipeCapture {
+            local_only,
             window,
             width,
             height,
@@ -311,7 +323,10 @@ impl Extract {
 
         let run_ffmpeg = |use_cuda: bool| -> anyhow::Result<()> {
             ensure!(!frame_barrier.is_cancelled(), "FFmpeg capture stopped");
-            let mut cmd = Command::new(crate::ffmpeg_tools::executable("ffmpeg"));
+            let mut cmd = crate::process::ffmpeg_command("ffmpeg", local_only);
+            if local_only {
+                cmd.args(LOCAL_INPUT);
+            }
             if authority {
                 cmd.arg("-copyts");
             }
@@ -327,6 +342,7 @@ impl Extract {
                 .arg2("-ss", start_s)
                 .arg2("-t", capture_time_s)
                 .arg2("-i", &video)
+                .arg2_if(local_only, "-map", "0:V:0")
                 .arg2("-r", &capture_frame_rate)
                 .arg2("-fps_mode", "cfr")
                 .arg2_opt("-vf", authority_filter.as_ref().or(vfilter.as_ref()))
@@ -341,7 +357,11 @@ impl Extract {
                 .arg("-y")
                 .arg("pipe:1")
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
+                .stderr(if local_only {
+                    std::process::Stdio::null()
+                } else {
+                    std::process::Stdio::piped()
+                })
                 .spawn()
                 .with_context(|| {
                     if authority {
@@ -376,8 +396,8 @@ impl Extract {
             } else {
                 None
             };
-            let mut reader = BufReader::new(stdout);
-            let read_frames = (|| -> anyhow::Result<bool> {
+            let read_frames = move || -> anyhow::Result<bool> {
+                let mut reader = BufReader::new(stdout);
                 let mut last_frame = None;
                 let mut eof = false;
                 for frame_index in 0..capture_frames as usize {
@@ -429,8 +449,16 @@ impl Extract {
                     }
                 }
                 Ok(true)
-            })();
-            drop(reader);
+            };
+            if local_only {
+                crate::process::preview_pipe(
+                    &mut child,
+                    || frame_barrier.is_cancelled(),
+                    read_frames,
+                )?;
+                return Ok(());
+            }
+            let read_frames = read_frames();
             if !matches!(read_frames, Ok(true)) {
                 let _ = child.kill();
             }
@@ -562,11 +590,19 @@ impl fmt::Display for OutTemplate {
 // --- Bounded pipe-based extraction ---
 
 static CUDA_AVAILABLE: AtomicBool = AtomicBool::new(false);
+// Refuse playlist demuxers as well as external protocols, even for renamed files.
+pub(super) const LOCAL_INPUT: [&str; 4] = [
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
+];
 const FFMPEG_THREADS_PER_CAPTURE: u8 = 3;
 type AuthorityRecords = Arc<Mutex<Vec<Option<Vec<SourceSelection>>>>>;
 
 #[derive(Clone)]
 struct PipeCapture {
+    local_only: bool,
     window: CaptureWindow,
     width: u32,
     height: u32,
@@ -667,7 +703,6 @@ impl super::CaptureInterrupt for FrameBarrier {
 }
 
 impl PipeExtractStream {
-    #[cfg(windows)]
     pub(super) fn interrupt_handle(&self) -> Arc<dyn super::CaptureInterrupt> {
         self.frame_barrier.clone()
     }
