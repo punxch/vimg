@@ -1,5 +1,6 @@
 use super::PreviewRun;
 use crate::command::{MediaDescriptor, extract::LOCAL_INPUT, frame_schedule::Rational};
+use crate::process::CommandExt;
 use anyhow::{Context, ensure};
 use serde_json::Value;
 use std::{
@@ -179,7 +180,7 @@ pub(super) fn probe_json(path: &Path, run: &PreviewRun, options: &[&str]) -> any
         .arg(path)
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_piped()?;
     let stdout = child.stdout.take().unwrap();
     let data = crate::process::preview_pipe(
         &mut child,

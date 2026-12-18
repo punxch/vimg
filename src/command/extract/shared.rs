@@ -143,7 +143,9 @@ fn run_shared(
     records: Option<AuthorityRecords>,
 ) -> anyhow::Result<()> {
     ensure!(!cancel.is_cancelled(), "FFmpeg capture stopped");
-    let mut child = cmd.spawn().context("starting shared FFmpeg capture")?;
+    let mut child = cmd
+        .spawn_piped()
+        .context("starting shared FFmpeg capture")?;
     #[cfg(windows)]
     if let Err(error) = cancel.track(&child) {
         let _ = child.kill();

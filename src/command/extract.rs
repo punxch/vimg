@@ -366,7 +366,7 @@ impl Extract {
                 } else {
                     std::process::Stdio::piped()
                 })
-                .spawn()
+                .spawn_piped()
                 .with_context(|| {
                     if authority {
                         "decoding failed: could not start instrumented FFmpeg capture"

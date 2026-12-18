@@ -1196,7 +1196,7 @@ fn spawn_attempt_encoder(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_piped()
         .map_err(Into::into)
 }
 

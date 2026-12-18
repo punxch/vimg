@@ -3,7 +3,7 @@ use super::native_drain::{CleanupFailure, FailureGeneration, NativeDrain};
 use super::vcs::{PreviewInterrupts, PreviewRun};
 mod delivery;
 mod rpc;
-use crate::command;
+use crate::{command, process::CommandExt};
 use anyhow::{Context, ensure};
 use delivery::{Delivery, DeliveryStatus, Receipt, Replies};
 use std::{
@@ -1173,7 +1173,7 @@ fn receive_yazi_requests(scheduler: Arc<Scheduler>, ya: &Path) -> anyhow::Result
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .spawn()
+            .spawn_piped()
             .context("Cannot start `ya sub`; is Yazi installed?")?;
         let stdout = child
             .stdout

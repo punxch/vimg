@@ -77,6 +77,9 @@ pub(crate) fn probe_file(
 
 #[allow(dead_code)]
 pub trait CommandExt {
+    /// Start a child without inheriting pipes being created by another worker.
+    fn spawn_piped(&mut self) -> std::io::Result<std::process::Child>;
+
     /// Adds an argument if `condition` otherwise noop.
     fn arg_if(&mut self, condition: bool, a: impl ArgString) -> &mut Self;
 
@@ -91,6 +94,20 @@ pub trait CommandExt {
 }
 
 impl CommandExt for std::process::Command {
+    fn spawn_piped(&mut self) -> std::io::Result<std::process::Child> {
+        // On macOS a concurrent spawn can inherit a pipe before close-on-exec
+        // is set. A stray writer keeps the reader waiting for EOF even after
+        // its decoder exits. Release the lock before any I/O or child waits.
+        #[cfg(target_os = "macos")]
+        let _guard = {
+            static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            SPAWN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        self.spawn()
+    }
+
     fn arg_if(&mut self, c: bool, arg: impl ArgString) -> &mut Self {
         match c {
             true => self.arg(arg.arg_string()),
@@ -162,4 +179,54 @@ impl ArgString for Arc<str> {
     fn arg_string(&self) -> Cow<'_, OsStr> {
         Cow::Borrowed((**self).as_ref())
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn closing_one_pipe_does_not_require_other_children_to_exit() {
+    use std::{
+        process::{Command, Stdio},
+        sync::{Barrier, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    // Match a preview's nine decoders and one encoder. Keep the other
+    // children alive while each read waits for its own EOF.
+    let start = Barrier::new(10);
+    thread::scope(|scope| {
+        let tasks: Vec<_> = (0..10)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    Command::new("/bin/cat")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn_piped()
+                        .unwrap()
+                })
+            })
+            .collect();
+        let mut children: Vec<_> = tasks.into_iter().map(|t| t.join().unwrap()).collect();
+        while let Some(child) = children.pop() {
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = tx.send(child.wait_with_output());
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            if result.is_err() {
+                for peer in &mut children {
+                    let _ = peer.kill();
+                    let _ = peer.wait();
+                }
+            }
+            assert!(
+                result
+                    .expect("peer kept a pipe open")
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+    });
 }
