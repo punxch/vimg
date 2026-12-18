@@ -31,6 +31,10 @@ gridthumb join [OPTIONS] --columns <COLUMNS> --output <OUTPUT> <CAPTURE_IMAGES>.
 
 ### Command: serve
 
+The default transport is Yazi DDS. RustyFiles launches a separate
+[`serve --transport http` session](docs/rustyfiles.md) for static JPEG
+contact sheets. It needs no Yazi process or CLI.
+
 `gridthumb.yazi` starts the long-lived preview service automatically when an
 animated preview is first needed. The first DDS handshake discovers a running
 service or starts one. When the service advertises a delivery session, subsequent
