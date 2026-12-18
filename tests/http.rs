@@ -96,8 +96,28 @@ impl Service {
     }
 
     fn finish(&self, ticket: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let mut after = 0;
+        self.next_result(ticket, 0, true)
+    }
+
+    fn animate(&self, pane: &str, seq: u64, ticket: &str, path: &Path) {
+        let reply = self.call(
+            "preview.submit",
+            json!({"pane":pane,"seq":seq,"ticket":ticket,"path":path,
+            "mode":"auto","formats":["image/jpeg","image/avif-sequence"]}),
+        );
+        assert_eq!(reply["result"]["accepted"], true, "{reply}");
+    }
+
+    fn acknowledge(&self, ticket: &str, jpeg: &Value) {
+        let response = self.call(
+            "preview.wait",
+            json!({"ticket":ticket,"after":jpeg["rev"],"waitMs":0}),
+        );
+        assert_eq!(response["result"], *jpeg);
+    }
+
+    fn next_result(&self, ticket: &str, mut after: u64, final_only: bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             assert!(Instant::now() < deadline);
             let response = self.call(
@@ -108,7 +128,8 @@ impl Service {
             assert_eq!(result["ticket"], ticket, "{response}");
             let rev = result["rev"].as_u64().unwrap();
             assert!(rev >= after);
-            if result["final"] == true {
+            if result["final"] == true || (!final_only && result["state"] == "ready" && rev > after)
+            {
                 return result.clone();
             }
             after = rev;
@@ -173,7 +194,10 @@ fn slowly_fragmented_headers_and_body_still_receive_one_reply() {
     socket.read_to_string(&mut reply).unwrap();
     let response: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(response["id"], 7);
-    assert_eq!(response["result"]["formats"], json!(["image/jpeg"]));
+    assert_eq!(
+        response["result"]["formats"],
+        json!(["image/jpeg", "image/avif-sequence"])
+    );
 }
 
 #[test]
@@ -201,7 +225,7 @@ fn handshake_authorization_and_exclusive_session() {
     }
     assert_eq!(
         service.call("capabilities", json!({"protocolMajor":1}))["result"]["formats"],
-        json!(["image/jpeg"])
+        json!(["image/jpeg", "image/avif-sequence"])
     );
     assert_eq!(
         service.call("capabilities", json!({"protocolMajor":2}))["error"]["code"],
@@ -276,6 +300,215 @@ fn shared_render_reselection_repair_and_restart() {
     );
     assert_eq!(service.finish("unsupported")["reason"], "unsupported");
     assert!(!dir.0.join("leak.log").exists());
+}
+
+fn check_animation(path: &Path) {
+    let tracks = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=index,nb_frames",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(tracks.status.success());
+    let probe: Value = serde_json::from_slice(&tracks.stdout).unwrap();
+    let track = probe["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["nb_frames"] == "30")
+        .unwrap();
+    let frames = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            &format!("0:{}", track["index"]),
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "framemd5",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(frames.status.success());
+    let decoded = String::from_utf8(frames.stdout).unwrap();
+    assert!(decoded.contains("#tb 0: 1/20"));
+    assert!(decoded.contains("#dimensions 0: 480x480"));
+    let hashes: Vec<_> = decoded
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .enumerate()
+        .map(|(index, line)| {
+            let fields: Vec<_> = line.split(',').map(str::trim).collect();
+            assert_eq!(fields[2].parse::<usize>().unwrap(), index);
+            assert_eq!(fields[3], "1");
+            fields[5]
+        })
+        .collect();
+    assert_eq!(hashes.len(), 30);
+    assert_ne!(hashes[0], hashes[15]);
+}
+
+#[test]
+#[ignore = "requires ffmpeg with libsvtav1 and ffprobe"]
+fn cold_preview_waits_for_the_jpeg_reader_then_reuses_motion_after_restart() {
+    let dir = Directory::new();
+    let video = dir.0.join("视频 test.MKV");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=20:duration=3",
+                "-c:v",
+                "ffv1"
+            ])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let service = Service::new(&dir.0);
+    service.animate("a", 1, "cold", &video);
+    let jpeg = service.next_result("cold", 0, false);
+    assert_eq!(jpeg["artifact"]["format"], "image/jpeg", "{jpeg}");
+    assert_eq!(jpeg["final"], false);
+    assert_eq!(jpeg["cacheHit"], false);
+    thread::sleep(Duration::from_millis(350));
+    assert_eq!(service.next_result("cold", 0, false), jpeg);
+    let rev = jpeg["rev"].as_u64().unwrap();
+    let movie = service.next_result("cold", rev, false);
+    assert_eq!(
+        movie["artifact"]["format"], "image/avif-sequence",
+        "{movie}"
+    );
+    assert_eq!(movie["final"], true);
+    assert_eq!(movie["cacheHit"], false);
+    assert!(movie["rev"].as_u64().unwrap() > rev);
+    let relative = movie["artifact"]["relativePath"].as_str().unwrap();
+    assert!(relative.starts_with("assets/") && relative.ends_with("/grid.avif"));
+    let path = dir.0.join(relative);
+    assert!(path.metadata().unwrap().len() <= 16 * 1024 * 1024);
+    check_animation(&path);
+    assert!(
+        dir.0
+            .join(jpeg["artifact"]["relativePath"].as_str().unwrap())
+            .is_file()
+    );
+    drop(service);
+    let service = Service::new(&dir.0);
+    service.animate("a", 1, "warm", &video);
+    let hit = service.next_result("warm", 0, false);
+    assert_eq!(hit["artifact"], movie["artifact"]);
+    assert_eq!(hit["cacheHit"], true);
+    assert_eq!(hit["final"], true);
+    for (seq, damaged) in [(2, path.clone()), (3, path.with_file_name("manifest.json"))] {
+        let ticket = format!("repair-{seq}");
+        let file = fs::OpenOptions::new().write(true).open(&damaged).unwrap();
+        file.set_len(32).unwrap();
+        drop(file);
+        service.animate("a", seq, &ticket, &video);
+        let fallback = service.next_result(&ticket, 0, false);
+        assert_eq!(fallback["artifact"], jpeg["artifact"]);
+        assert_eq!(fallback["cacheHit"], true);
+        let repaired = service.finish(&ticket);
+        assert_eq!(repaired["artifact"], movie["artifact"]);
+        assert_eq!(repaired["cacheHit"], false);
+    }
+    assert!(!dir.0.join("leak.log").exists());
+}
+
+#[test]
+#[ignore = "requires ffmpeg with libsvtav1 and ffprobe"]
+fn mixed_subscribers_keep_their_own_format_and_reader_progress() {
+    let dir = Directory::new();
+    let video = dir.0.join("shared.mkv");
+    fs::copy("tests/fixtures/preview-drain.mkv", &video).unwrap();
+    let service = Service::new(&dir.0);
+    for pane in ["leaving", "watching", "late"] {
+        service.animate(pane, 1, pane, &video);
+    }
+    service.submit("still", 1, "still", &video);
+    let still = service.next_result("still", 0, false);
+    assert_eq!(still["final"], true);
+    assert_eq!(still["artifact"]["format"], "image/jpeg");
+    for pane in ["leaving", "watching"] {
+        let jpeg = service.next_result(pane, 0, false);
+        assert_eq!(jpeg["artifact"], still["artifact"]);
+        assert_eq!(jpeg["final"], false);
+        service.acknowledge(pane, &jpeg);
+    }
+    service.call(
+        "preview.cancel",
+        json!({"pane":"leaving","seq":1,"ticket":"leaving"}),
+    );
+    assert_eq!(service.finish("leaving")["state"], "cancelled");
+    let movie = service.finish("watching");
+    assert_eq!(
+        movie["artifact"]["format"], "image/avif-sequence",
+        "{movie}"
+    );
+    assert_eq!(movie["cacheHit"], false);
+    let late = service.next_result("late", 0, false);
+    assert_eq!(late["artifact"], still["artifact"]);
+    assert_eq!(late["final"], false);
+    let reused = service.finish("late");
+    assert_eq!(reused["artifact"], movie["artifact"]);
+    assert_eq!(reused["cacheHit"], true);
+    for (mode, formats) in [
+        ("auto", json!(["image/jpeg"])),
+        ("static", json!(["image/jpeg", "image/avif-sequence"])),
+    ] {
+        service.call(
+            "preview.submit",
+            json!({"pane":mode,"ticket":mode,"seq":2,
+            "path":video,"mode":mode,"formats":formats}),
+        );
+        let grid = service.next_result(mode, 0, false);
+        assert_eq!(grid["artifact"], still["artifact"]);
+        assert_eq!(grid["final"], true);
+    }
+    assert_eq!(service.finish("still"), still);
+}
+
+#[test]
+#[ignore = "requires ffmpeg and ffprobe"]
+fn last_cancellation_and_source_replacement_preserve_the_jpeg() {
+    let dir = Directory::new();
+    let video = dir.0.join("change.mkv");
+    fs::copy("tests/fixtures/preview-drain.mkv", &video).unwrap();
+    let service = Service::new(&dir.0);
+    service.animate("a", 1, "first", &video);
+    let jpeg = service.next_result("first", 0, false);
+    service.acknowledge("first", &jpeg);
+    service.call(
+        "preview.cancel",
+        json!({"pane":"a","seq":1,"ticket":"first"}),
+    );
+    assert_eq!(service.finish("first")["state"], "cancelled");
+    service.animate("a", 2, "next", &video);
+    let next = service.next_result("next", 0, false);
+    assert_eq!(next["artifact"], jpeg["artifact"]);
+    assert_eq!(next["cacheHit"], true);
+    fs::write(&video, b"replacement").unwrap();
+    let failed = service.finish("next");
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["reason"], "source_changed");
+    assert!(failed["rev"].as_u64().unwrap() > next["rev"].as_u64().unwrap());
+    let path = dir
+        .0
+        .join(jpeg["artifact"]["relativePath"].as_str().unwrap());
+    assert_eq!(image::open(path).unwrap().width(), 480);
 }
 
 #[test]

@@ -211,7 +211,7 @@ impl PreviewRun {
         Ok(())
     }
 
-    fn begin_publication(&self) -> anyhow::Result<()> {
+    pub(super) fn begin_publication(&self) -> anyhow::Result<()> {
         self.phase
             .compare_exchange(
                 Self::RENDERING,
@@ -383,7 +383,11 @@ impl Vcs {
         if let Some(gate) = super::native_drain::testing::BEFORE_PUBLISH.take() {
             gate.wait();
         }
-        control.begin_publication()?;
+        if self.args.local_only {
+            control.checkpoint()?;
+        } else {
+            control.begin_publication()?;
+        }
         if let Some(prepared_authority) = prepared_authority {
             let publication = OutputPublication::publish(&attempt.temp_output.path, &out_file)?;
             attempt.temp_output.disarm();
@@ -854,23 +858,6 @@ struct AttemptEncoder {
 }
 
 impl AttemptEncoder {
-    fn write_static_jpeg(
-        &mut self,
-        grid: image::RgbImage,
-        control: &PreviewRun,
-    ) -> anyhow::Result<()> {
-        let child = self.child.as_mut().context("JPEG encoder closed")?;
-        let mut input = child.stdin.take().context("JPEG encoder has no input")?;
-        crate::process::preview_pipe(
-            child,
-            || control.is_cancelled(),
-            move || {
-                std::io::Write::write_all(&mut input, grid.as_raw())?;
-                Ok(())
-            },
-        )
-    }
-
     fn new(child: Child) -> Self {
         Self {
             child: Some(child),
@@ -996,6 +983,42 @@ fn run_vcs_attempt<'run>(
             authority: None,
         });
     }
+    if vcs.args.local_only {
+        let mut child = spawn_attempt_encoder(
+            vcs,
+            &temp_output.path,
+            grid_w,
+            grid_h,
+            context.is_jpg,
+            context.is_webp,
+        )
+        .map_err(command::CaptureAttemptError::fatal)?;
+        let mut input = child.stdin.take().expect("encoder stdin is piped");
+        let stream_timings = crate::process::preview_pipe(
+            &mut child,
+            || context.control.is_cancelled(),
+            || {
+                Ok(write_stream_frames(
+                    &stream,
+                    vcs.columns,
+                    context,
+                    move |grid| {
+                        std::io::Write::write_all(&mut input, grid.as_raw())
+                            .map_err(|error| command::CaptureAttemptError::fatal(error.into()))
+                    },
+                    &mut None,
+                ))
+            },
+        )
+        .map_err(command::CaptureAttemptError::fatal)??;
+        return Ok(VcsAttempt {
+            temp_output,
+            capture_completion: stream.finish()?,
+            stream_timings,
+            encoder_tail: Duration::ZERO,
+            authority: None,
+        });
+    }
     let defer_encoder = backend == command::CaptureBackendPolicy::Libav;
     let mut encoder = GridEncoder::new(
         vcs,
@@ -1012,8 +1035,13 @@ fn run_vcs_attempt<'run>(
         .transpose()
         .map_err(command::CaptureAttemptError::fatal)?;
     context.spinner.set_message("Joining");
-    let stream_timings =
-        write_stream_frames(&stream, vcs.columns, context, &mut encoder, &mut authority)?;
+    let stream_timings = write_stream_frames(
+        &stream,
+        vcs.columns,
+        context,
+        |grid| encoder.write_grid(grid),
+        &mut authority,
+    )?;
     #[cfg(all(windows, feature = "in-process-decode"))]
     let native_wait = if backend == command::CaptureBackendPolicy::Libav
         && let Some(run) = &context.control.native
@@ -1137,7 +1165,7 @@ fn write_stream_frames(
     stream: &command::CaptureStream,
     columns: u32,
     context: &VcsAttemptContext,
-    encoder: &mut GridEncoder,
+    mut write_grid: impl FnMut(image::RgbImage) -> Result<(), command::CaptureAttemptError>,
     authority: &mut Option<command::AuthorityRecorder>,
 ) -> Result<StreamTimings, command::CaptureAttemptError> {
     let started = Instant::now();
@@ -1248,16 +1276,7 @@ fn write_stream_frames(
                 .map_err(command::CaptureAttemptError::fatal)?;
         }
         let write_started = profile.then(Instant::now);
-        if plan.local_only
-            && context.is_jpg
-            && let GridEncoder::Subprocess(output) = encoder
-        {
-            output
-                .write_static_jpeg(grid, context.control)
-                .map_err(command::CaptureAttemptError::fatal)?;
-        } else {
-            encoder.write_grid(grid)?;
-        }
+        write_grid(grid)?;
         if let Some(write_started) = write_started {
             timings.encoder_write += write_started.elapsed();
         }

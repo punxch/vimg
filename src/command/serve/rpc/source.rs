@@ -119,26 +119,16 @@ impl Source {
     }
 
     pub(super) fn probe(&self, run: &PreviewRun) -> anyhow::Result<MediaDescriptor> {
-        let mut child = crate::process::ffmpeg_command("ffprobe", true)
-            .args(LOCAL_INPUT)
-            .args(["-v", "error", "-select_streams", "V:0", "-show_entries",
+        let media = probe_json(
+            &self.path,
+            run,
+            &[
+                "-select_streams",
+                "V:0",
+                "-show_entries",
                 "format=duration:stream=width,height,time_base,codec_name:stream_side_data=rotation",
-                "-of", "json"])
-            .arg(&self.path)
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stdout = child.stdout.take().unwrap();
-        let data = crate::process::preview_pipe(
-            &mut child,
-            || run.is_cancelled(),
-            move || {
-                let mut data = Vec::new();
-                stdout.take(65536).read_to_end(&mut data)?;
-                Ok(data)
-            },
+            ],
         )?;
-        let media: Value = serde_json::from_slice(&data)?;
         let video = &media["streams"][0];
         let dimension = |name: &str| {
             video[name]
@@ -174,6 +164,30 @@ impl Source {
             source_time_base: Some(Rational::new(num.parse()?, den.parse()?)),
         })
     }
+}
+
+pub(super) fn probe_json(path: &Path, run: &PreviewRun, options: &[&str]) -> anyhow::Result<Value> {
+    ensure!(!run.is_cancelled());
+    let mut child = crate::process::ffmpeg_command("ffprobe", true)
+        .args(LOCAL_INPUT)
+        .args(["-v", "error", "-of", "json"])
+        .args(options)
+        .arg(path)
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let data = crate::process::preview_pipe(
+        &mut child,
+        || run.is_cancelled(),
+        move || {
+            let mut data = Vec::new();
+            stdout.take(65537).read_to_end(&mut data)?;
+            ensure!(data.len() <= 65536);
+            Ok(data)
+        },
+    )?;
+    Ok(serde_json::from_slice(&data)?)
 }
 
 pub(super) fn require_plain(metadata: &fs::Metadata) -> anyhow::Result<()> {

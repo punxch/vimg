@@ -41,6 +41,81 @@ fn poll(session: &Session, ticket: &str) -> Value {
         .unwrap()
 }
 
+fn grid(profile: cache::Profile) -> Artifact {
+    Artifact {
+        key: "0123456789abcdef".into(),
+        profile,
+        width: 480,
+        height: 480,
+        hit: true,
+    }
+}
+
+#[test]
+fn a_static_subscriber_cannot_receive_a_shared_animation_hit() {
+    let files = Fixtures::new();
+    let path = files.file(1);
+    let service = Session::default();
+    service
+        .call("preview.submit", submit("one", 1, "one", &path))
+        .unwrap();
+    let (_, _, run) = service.state.lock().unwrap().next().unwrap();
+    let mut still = submit("two", 1, "two", &path);
+    still["mode"] = json!("static");
+    service.call("preview.submit", still).unwrap();
+    let running = poll(&service, "two");
+    assert_eq!(running["state"], "running");
+    service.state.lock().unwrap().finish(Ok(grid(MOTION)));
+    assert!(!run.is_cancelled());
+    assert_eq!(
+        poll(&service, "one")["artifact"]["format"],
+        "image/avif-sequence"
+    );
+    assert_eq!(poll(&service, "two"), running);
+    service.state.lock().unwrap().next().unwrap();
+    service.state.lock().unwrap().finish(Ok(grid(STILL)));
+    let reply = poll(&service, "two");
+    assert_eq!(reply["artifact"]["format"], JPEG);
+    assert_eq!(reply["final"], true);
+}
+
+#[test]
+fn a_late_wait_joins_an_active_upgrade_and_only_the_last_cancel_stops_it() {
+    let files = Fixtures::new();
+    let path = files.file(1);
+    let service = Session::default();
+    for pane in ["first", "second", "unread"] {
+        service
+            .call("preview.submit", submit(pane, 1, pane, &path))
+            .unwrap();
+    }
+    service.state.lock().unwrap().next().unwrap();
+    service.state.lock().unwrap().finish(Ok(grid(STILL)));
+    let jpeg = poll(&service, "unread");
+    assert_eq!(jpeg["final"], false);
+    let acknowledge = |ticket| {
+        service
+            .call(
+                "preview.wait",
+                json!({"ticket":ticket,"after":jpeg["rev"],"waitMs":0}),
+            )
+            .unwrap();
+    };
+    acknowledge("first");
+    std::thread::sleep(DWELL);
+    let (_, _, run) = service.state.lock().unwrap().next().unwrap();
+    acknowledge("second");
+    for pane in ["first", "second"] {
+        service
+            .call("preview.cancel", json!({"pane":pane,"seq":1,"ticket":pane}))
+            .unwrap();
+        assert_eq!(run.is_cancelled(), pane == "second");
+        assert_eq!(poll(&service, pane)["state"], "cancelled");
+    }
+    service.state.lock().unwrap().finish(Err("decode_failed"));
+    assert_eq!(poll(&service, "unread"), jpeg);
+}
+
 #[test]
 fn only_the_last_cancel_interrupts_shared_work() {
     let files = Fixtures::new();
@@ -51,7 +126,7 @@ fn only_the_last_cancel_interrupts_shared_work() {
             .call("preview.submit", submit(pane, 1, pane, &path))
             .unwrap();
     }
-    let (_, run) = service.state.lock().unwrap().next().unwrap();
+    let (_, _, run) = service.state.lock().unwrap().next().unwrap();
     assert_eq!(poll(&service, "first")["state"], "running");
     assert_eq!(poll(&service, "second")["state"], "running");
     let first = json!({"pane":"first", "seq":1,"ticket":"first"});
@@ -81,7 +156,7 @@ fn a_b_a_and_cancel_before_submit_cannot_revive_stale_tickets() {
     let service = Session::default();
     let first = submit("p", 1, "first", &a);
     service.call("preview.submit", first.clone()).unwrap();
-    let (_, run) = service.state.lock().unwrap().next().unwrap();
+    let (_, _, run) = service.state.lock().unwrap().next().unwrap();
     service
         .call("preview.submit", submit("p", 2, "b", &b))
         .unwrap();
@@ -126,7 +201,7 @@ fn capacity_counts_distinct_jobs_and_newest_request_gets_priority() {
             .call("preview.submit", submit(&pane, 1, &pane, path))
             .unwrap();
     }
-    let (source, _) = service.state.lock().unwrap().next().unwrap();
+    let (source, _, _) = service.state.lock().unwrap().next().unwrap();
     assert_eq!(source, Source::read(&paths[9]).unwrap());
     assert!(matches!(
         service.call("preview.submit", submit("extra", 1, "eleven", &paths[10])),
@@ -140,7 +215,7 @@ fn capacity_counts_distinct_jobs_and_newest_request_gets_priority() {
         .call("preview.submit", submit("priority", 1, "first", &paths[0]))
         .unwrap();
     service.state.lock().unwrap().finish(Err("decode_failed"));
-    let (source, _) = service.state.lock().unwrap().next().unwrap();
+    let (source, _, _) = service.state.lock().unwrap().next().unwrap();
     assert_eq!(source, Source::read(&paths[0]).unwrap());
     assert_eq!(poll(&service, "first")["state"], "running");
     assert_eq!(poll(&service, "shared")["reason"], "decode_failed");

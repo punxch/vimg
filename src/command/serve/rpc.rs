@@ -5,7 +5,7 @@ mod source;
 mod tests;
 
 use super::{MAX_JOBS, PreviewInterrupts, PreviewRun};
-use cache::Artifact;
+use cache::{Artifact, MOTION, STILL};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use source::Source;
@@ -17,7 +17,10 @@ use std::{
 
 pub(super) use http::run;
 
-const JPEG: &str = "image/jpeg";
+const JPEG: &str = STILL.mime;
+const JPEG_REV: u64 = 2;
+const MOTION_REV: u64 = 3;
+const DWELL: Duration = Duration::from_millis(200);
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 const MAX_PANES: usize = 1024;
 const IDLE: Duration = Duration::from_secs(60);
@@ -51,6 +54,12 @@ struct Submit {
     formats: Vec<String>,
 }
 
+impl Submit {
+    fn motion(&self) -> bool {
+        self.mode == "auto" && self.formats.iter().any(|format| format == MOTION.mime)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Wait {
@@ -64,11 +73,26 @@ enum Change {
     Cancel(Selection),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Still,
+    Auto,
+    Upgrade,
+}
+
+enum Upgrade {
+    AwaitReader,
+    Due(Instant),
+    Running,
+}
+
 enum Status {
     Queued,
+    AwaitStill,
     Running,
+    Preview(Artifact, Upgrade),
     Ready(Artifact),
-    Failed(&'static str),
+    Failed(&'static str, u64),
 }
 
 struct Subscription {
@@ -79,28 +103,42 @@ struct Subscription {
 }
 
 impl Subscription {
+    fn running(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Running | Status::Preview(_, Upgrade::Running)
+        )
+    }
+
     fn reply(&self) -> Value {
         let id = &self.request.selection;
         let mut result = json!({"ticket": id.ticket, "seq": id.seq});
         let (state, rev) = match &self.status {
             Status::Queued => ("queued", 0),
-            Status::Running => ("running", 1),
-            Status::Ready(artifact) => {
+            Status::AwaitStill | Status::Running => ("running", 1),
+            Status::Preview(artifact, _) | Status::Ready(artifact) => {
                 result["artifact"] = json!({
-                    "relativePath": artifact.relative_path,
-                    "width": artifact.width, "height": artifact.height, "format": JPEG
+                    "relativePath": artifact.relative_path(),
+                    "width": artifact.width, "height": artifact.height, "format": artifact.profile.mime
                 });
                 result["cacheHit"] = json!(artifact.hit);
-                ("ready", 2)
+                (
+                    "ready",
+                    if artifact.profile == STILL {
+                        JPEG_REV
+                    } else {
+                        MOTION_REV
+                    },
+                )
             }
-            Status::Failed(reason) => {
+            Status::Failed(reason, rev) => {
                 result["reason"] = json!(reason);
-                ("failed", 2)
+                ("failed", *rev)
             }
         };
         result["state"] = json!(state);
         result["rev"] = json!(rev);
-        result["final"] = json!(rev == 2);
+        result["final"] = json!(matches!(self.status, Status::Ready(_) | Status::Failed(..)));
         result
     }
 }
@@ -117,7 +155,7 @@ struct State {
     live: HashMap<String, Subscription>,
     cancelled: VecDeque<Selection>,
     waiting: HashSet<String>,
-    active: Option<(Source, Arc<PreviewRun>)>,
+    active: Option<(Source, Task, Arc<PreviewRun>)>,
     serial: u64,
     last_request: Instant,
     stopping: bool,
@@ -203,28 +241,25 @@ impl State {
         }
         self.advance(id)?;
         let status = if let Some(key) = &source {
-            if self
-                .active
-                .as_ref()
-                .is_some_and(|(active, run)| active == key && !run.is_cancelled())
-            {
+            if self.active.as_ref().is_some_and(|(active, task, run)| {
+                active == key && !run.is_cancelled() && *task != Task::Upgrade
+            }) {
                 Status::Running
             } else {
-                let queued: HashSet<_> = self
+                let jobs: HashSet<_> = self
                     .live
                     .values()
-                    .filter(|s| matches!(s.status, Status::Queued))
+                    .filter(|s| !matches!(s.status, Status::Ready(_) | Status::Failed(..)))
                     .filter_map(|s| s.source.as_ref())
+                    .chain(self.active.as_ref().map(|(source, _, _)| source))
                     .collect();
-                if !queued.contains(key)
-                    && queued.len() + usize::from(self.active.is_some()) >= MAX_JOBS
-                {
+                if !jobs.contains(key) && jobs.len() >= MAX_JOBS {
                     return Err(Fault::Busy);
                 }
                 Status::Queued
             }
         } else {
-            Status::Failed("unsupported")
+            Status::Failed("unsupported", JPEG_REV)
         };
         self.serial += 1;
         self.live.insert(
@@ -252,48 +287,89 @@ impl State {
             .iter()
             .find(|s| s.ticket == ticket)
             .ok_or(Fault::Params)?;
-        Ok(json!({"ticket":ticket,"seq":old.seq,"rev":3,"state":"cancelled","final":true}))
+        Ok(json!({"ticket":ticket,"seq":old.seq,"rev":4,"state":"cancelled","final":true}))
     }
 
     fn interrupt_orphan(&self) -> Option<PreviewInterrupts> {
-        let (_, run) = self.active.as_ref()?;
-        if self.stopping
-            || !self
-                .live
-                .values()
-                .any(|s| matches!(s.status, Status::Running))
-        {
+        let (_, _, run) = self.active.as_ref()?;
+        if self.stopping || !self.live.values().any(Subscription::running) {
             return run.cancel();
         }
         None
     }
 
-    fn next(&mut self) -> Option<(Source, Arc<PreviewRun>)> {
-        let key = self
+    fn acknowledge(&mut self, ticket: &str) {
+        if let Some(s) = self
+            .live
+            .values_mut()
+            .find(|s| s.request.selection.ticket == ticket)
+            && let Status::Preview(_, upgrade @ Upgrade::AwaitReader) = &mut s.status
+        {
+            *upgrade = if self.active.as_ref().is_some_and(|(source, task, run)| {
+                *task == Task::Upgrade && s.source.as_ref() == Some(source) && !run.is_cancelled()
+            }) {
+                Upgrade::Running
+            } else {
+                Upgrade::Due(Instant::now() + DWELL)
+            };
+        }
+    }
+
+    fn next(&mut self) -> Option<(Source, Task, Arc<PreviewRun>)> {
+        let now = Instant::now();
+        let selected = self
             .live
             .values()
-            .filter(|s| matches!(s.status, Status::Queued))
-            .max_by_key(|s| s.priority)?
-            .source
-            .clone()?;
+            .filter(|s| {
+                matches!(s.status, Status::Queued | Status::AwaitStill)
+                    || matches!(s.status, Status::Preview(_, Upgrade::Due(at)) if at <= now)
+            })
+            .max_by_key(|s| s.priority)?;
+        let key = selected.source.clone()?;
+        let mut task = if matches!(selected.status, Status::Preview(..)) {
+            Task::Upgrade
+        } else {
+            Task::Still
+        };
         for s in self.live.values_mut() {
-            if matches!(s.status, Status::Queued) && s.source.as_ref() == Some(&key) {
-                s.status = Status::Running;
+            if s.source.as_ref() != Some(&key) {
+                continue;
+            }
+            match &mut s.status {
+                Status::Queued | Status::AwaitStill if task != Task::Upgrade => {
+                    if s.request.motion() {
+                        task = Task::Auto;
+                    }
+                    s.status = Status::Running;
+                }
+                Status::Preview(_, upgrade @ Upgrade::Due(_)) if task == Task::Upgrade => {
+                    *upgrade = Upgrade::Running;
+                }
+                _ => {}
             }
         }
         let run = Arc::new(PreviewRun::for_service());
-        self.active = Some((key.clone(), run.clone()));
-        Some((key, run))
+        self.active = Some((key.clone(), task, run.clone()));
+        Some((key, task, run))
     }
 
     fn finish(&mut self, result: Result<Artifact, &'static str>) {
         self.active = None;
         self.last_request = Instant::now();
         for s in self.live.values_mut() {
-            if matches!(s.status, Status::Running) {
+            if s.running() {
                 s.status = match &result {
+                    Ok(artifact) if artifact.profile == STILL && s.request.motion() => {
+                        Status::Preview(artifact.clone(), Upgrade::AwaitReader)
+                    }
+                    Ok(artifact) if artifact.profile == MOTION && !s.request.motion() => {
+                        Status::AwaitStill
+                    }
                     Ok(artifact) => Status::Ready(artifact.clone()),
-                    Err(reason) => Status::Failed(reason),
+                    Err(reason) if matches!(s.status, Status::Preview(..)) => {
+                        Status::Failed(reason, MOTION_REV)
+                    }
+                    Err(reason) => Status::Failed(reason, JPEG_REV),
                 };
             }
         }
@@ -313,7 +389,7 @@ impl Session {
             "capabilities" if params["protocolMajor"].as_u64() == Some(1) => {
                 self.state.lock().unwrap().last_request = Instant::now();
                 return Ok(
-                    json!({"protocolMajor":1, "version":env!("CARGO_PKG_VERSION"), "formats":[JPEG]}),
+                    json!({"protocolMajor":1, "version":env!("CARGO_PKG_VERSION"), "formats":[JPEG, MOTION.mime]}),
                 );
             }
             "capabilities" => return Err(Fault::Params),
@@ -360,6 +436,10 @@ impl Session {
             return Err(Fault::Params);
         }
         state.last_request = Instant::now();
+        if wait.after == JPEG_REV {
+            state.acknowledge(&wait.ticket);
+            self.changed.notify_all();
+        }
         let deadline = Instant::now() + Duration::from_millis(wait.wait_ms.min(1000));
         let result = loop {
             let result = state.lookup(&wait.ticket);
@@ -379,26 +459,43 @@ impl Session {
     fn worker(&self, mut cache: cache::Cache) {
         loop {
             let mut state = self.state.lock().unwrap();
-            let (source, run) = loop {
+            let (source, task, run) = loop {
                 if state.stopping {
                     return;
                 }
                 if let Some(job) = state.next() {
                     break job;
                 }
-                state = self.changed.wait(state).unwrap();
+                let due = state
+                    .live
+                    .values()
+                    .filter_map(|s| match s.status {
+                        Status::Preview(_, Upgrade::Due(at)) => Some(at),
+                        _ => None,
+                    })
+                    .min();
+                state = if let Some(at) = due {
+                    self.changed
+                        .wait_timeout(state, at.saturating_duration_since(Instant::now()))
+                        .unwrap()
+                        .0
+                } else {
+                    self.changed.wait(state).unwrap()
+                };
             };
             let pinned: HashSet<_> = state
                 .live
                 .values()
                 .filter_map(|s| match &s.status {
-                    Status::Ready(artifact) => Some(artifact.relative_path.clone()),
+                    Status::Preview(artifact, _) | Status::Ready(artifact) => {
+                        Some(artifact.key.clone())
+                    }
                     _ => None,
                 })
                 .collect();
             drop(state);
             self.changed.notify_all();
-            let result = cache.render(&source, &run, &pinned);
+            let result = cache.render(&source, task, &run, &pinned);
             self.state.lock().unwrap().finish(result);
             self.changed.notify_all();
         }
@@ -411,7 +508,7 @@ impl Session {
             && !state
                 .live
                 .values()
-                .any(|s| matches!(s.status, Status::Queued))
+                .any(|s| matches!(s.status, Status::Queued | Status::AwaitStill))
     }
 
     fn stop(&self) {

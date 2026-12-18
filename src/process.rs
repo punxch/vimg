@@ -16,36 +16,39 @@ pub(crate) fn ffmpeg_command(name: &str, private: bool) -> std::process::Command
     command
 }
 
-pub(crate) fn preview_pipe<T: Send>(
+pub(crate) fn preview_pipe<T>(
     child: &mut std::process::Child,
-    cancelled: impl Fn() -> bool,
-    transfer: impl FnOnce() -> anyhow::Result<T> + Send,
+    cancelled: impl Fn() -> bool + Send,
+    transfer: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     use std::{
         thread,
         time::{Duration, Instant},
     };
     thread::scope(|scope| {
-        let pipe = scope.spawn(transfer);
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let status = loop {
-            if cancelled() || Instant::now() >= deadline {
-                let _ = child.kill();
-                break child.wait()?;
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => {
+        let monitor = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                if cancelled() || Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(error.into());
+                    anyhow::bail!("preview stopped");
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(error.into());
+                    }
                 }
             }
-        };
-        let result = pipe
+        });
+        let result = transfer();
+        let status = monitor
             .join()
-            .map_err(|_| anyhow::anyhow!("FFmpeg pipe stopped"))?;
+            .map_err(|_| anyhow::anyhow!("FFmpeg monitor stopped"))??;
         anyhow::ensure!(status.success(), "preview process failed");
         result
     })
