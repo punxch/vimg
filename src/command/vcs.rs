@@ -325,7 +325,35 @@ impl Vcs {
 
         let selected = execute_vcs_backend_candidates(&self, &capture, |backend| {
             let attempt_started = Instant::now();
-            let result = run_vcs_attempt(&self, &capture, backend, &attempt_context);
+            let run =
+                |windows| run_vcs_attempt(&self, &capture, backend, windows, &attempt_context);
+            let result = if backend == command::CaptureBackendPolicy::Ffmpeg
+                && is_in_process_preview_profile(&self, is_jpg, is_webp)
+                && plan.can_share_decode()
+            {
+                if profile {
+                    eprintln!(
+                        "[profile] ffmpeg shared decode windows={}",
+                        plan.windows().len()
+                    );
+                }
+                match run(command::FfmpegWindows::Shared) {
+                    Err(command::CaptureAttemptError::Backend(error)) => {
+                        control
+                            .checkpoint()
+                            .map_err(command::CaptureAttemptError::fatal)?;
+                        if profile {
+                            eprintln!(
+                                "[profile] shared decode failed: {error}; retrying separate windows"
+                            );
+                        }
+                        run(command::FfmpegWindows::Separate)
+                    }
+                    result => result,
+                }
+            } else {
+                run(command::FfmpegWindows::Separate)
+            };
             control
                 .checkpoint()
                 .map_err(command::CaptureAttemptError::fatal)?;
@@ -913,6 +941,7 @@ fn run_vcs_attempt<'run>(
     vcs: &Vcs,
     capture: &command::Capture,
     backend: command::CaptureBackendPolicy,
+    windows: command::FfmpegWindows,
     context: &VcsAttemptContext<'run>,
 ) -> Result<VcsAttempt<'run>, command::CaptureAttemptError> {
     context
@@ -924,15 +953,20 @@ fn run_vcs_attempt<'run>(
     )?;
 
     context.spinner.set_message("Extracting");
-    let stream = capture.start(backend, context.authority_manifest.is_some(), || {
-        #[cfg(all(windows, feature = "in-process-decode"))]
-        if let Some(run) = &context.control.native
-            && run.has_previous()
-        {
-            run.wait_for_previous()?;
-        }
-        Ok(())
-    })?;
+    let stream = capture.start(
+        backend,
+        windows,
+        context.authority_manifest.is_some(),
+        || {
+            #[cfg(all(windows, feature = "in-process-decode"))]
+            if let Some(run) = &context.control.native
+                && run.has_previous()
+            {
+                run.wait_for_previous()?;
+            }
+            Ok(())
+        },
+    )?;
     context
         .control
         .attach_capture(stream.interrupt_handle())
@@ -994,11 +1028,12 @@ fn run_vcs_attempt<'run>(
         )
         .map_err(command::CaptureAttemptError::fatal)?;
         let mut input = child.stdin.take().expect("encoder stdin is piped");
-        let stream_timings = crate::process::preview_pipe(
+        let mut streamed = None;
+        let encoder_status = crate::process::preview_pipe(
             &mut child,
             || context.control.is_cancelled(),
             || {
-                Ok(write_stream_frames(
+                streamed = Some(write_stream_frames(
                     &stream,
                     vcs.columns,
                     context,
@@ -1007,10 +1042,14 @@ fn run_vcs_attempt<'run>(
                             .map_err(|error| command::CaptureAttemptError::fatal(error.into()))
                     },
                     &mut None,
-                ))
+                ));
+                Ok(())
             },
-        )
-        .map_err(command::CaptureAttemptError::fatal)??;
+        );
+        // An empty or truncated input may also make the encoder fail. Preserve
+        // the capture error so the entire shared attempt can be retried.
+        let stream_timings = streamed.expect("preview_pipe always transfers input")?;
+        encoder_status.map_err(command::CaptureAttemptError::fatal)?;
         return Ok(VcsAttempt {
             temp_output,
             capture_completion: stream.finish()?,
@@ -1349,6 +1388,7 @@ mod tests {
         .unwrap();
         vcs.args.capture_frames = Some(30);
         vcs.args.media = Some(command::MediaDescriptor {
+            zero_start: false,
             duration_s: Some(18.0),
             width: Some(1920),
             height: Some(1080),
@@ -1771,6 +1811,45 @@ mod tests {
             vcs.capture_backend,
             command::CaptureBackendPolicy::VideoToolbox
         );
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with libsvtav1"]
+    fn short_video_track_retries_the_whole_preview_without_leaving_partial_output() {
+        let root = temporary_test_dir("shared-fallback");
+        let render = |name: &str, zero_start| {
+            let mut vcs = Vcs::try_parse_from([
+                "gridthumb",
+                "--capture-backend",
+                "ffmpeg",
+                "-c3",
+                "-H160",
+                "-n9",
+                "tests/fixtures/preview-drain.mkv",
+            ])
+            .unwrap();
+            // Simulate a longer audio track. The final window has only 20
+            // video frames and needs the separate decoder's EOF padding.
+            vcs.args.media = Some(command::MediaDescriptor {
+                zero_start,
+                duration_s: Some(2.5),
+                width: Some(32),
+                height: Some(32),
+                codec: Some("h264".into()),
+                source_time_base: Some(command::frame_schedule::Rational::new(1, 1000)),
+            });
+            vcs.args.local_only = true;
+            vcs.args.video = std::path::absolute(&vcs.args.video).unwrap();
+            let output = root.join(name);
+            vcs.output = Some(output.clone());
+            vcs.run().unwrap();
+            fs::read(output).unwrap()
+        };
+        let reference = render("separate.avif", false);
+        let retried = render("retried.avif", true);
+        assert!(!reference.is_empty() && reference == retried);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

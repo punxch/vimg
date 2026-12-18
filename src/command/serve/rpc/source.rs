@@ -126,7 +126,7 @@ impl Source {
                 "-select_streams",
                 "V:0",
                 "-show_entries",
-                "format=duration:stream=width,height,time_base,codec_name:stream_side_data=rotation",
+                "format=duration,start_time:stream=width,height,time_base,codec_name,start_time:stream_side_data=rotation",
             ],
         )?;
         let video = &media["streams"][0];
@@ -157,6 +157,10 @@ impl Source {
             .and_then(|tb| tb.split_once('/'))
             .context("No time base")?;
         Ok(MediaDescriptor {
+            zero_start: crate::command::zero_start(
+                media["format"]["start_time"].as_str(),
+                video["start_time"].as_str(),
+            ),
             duration_s: Some(duration_s),
             width: Some(width as u32),
             height: Some(height as u32),

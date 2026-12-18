@@ -167,6 +167,7 @@ impl Job {
                 || source_time_base.is_some()
                 || codec.is_some())
             .then_some(command::MediaDescriptor {
+                zero_start: false,
                 duration_s,
                 width,
                 height,
@@ -2062,6 +2063,7 @@ mod tests {
         .unwrap();
         vcs.args.capture_frames = Some(30);
         vcs.args.media = Some(command::MediaDescriptor {
+            zero_start: false,
             duration_s: Some(18.0),
             width: Some(1920),
             height: Some(1080),
@@ -2729,6 +2731,7 @@ mod tests {
         let capture = command::Capture::plan(&vcs.args, Some(160), None, false).unwrap();
         let properties = capture.capture_plan().media();
         let media = command::MediaDescriptor {
+            zero_start: properties.zero_start,
             duration_s: Some(properties.duration_s),
             width: Some(properties.width),
             height: Some(properties.height),
@@ -2841,6 +2844,7 @@ mod tests {
         let capture = command::Capture::plan(&vcs.args, Some(160), None, false).unwrap();
         let properties = capture.capture_plan().media();
         let media = command::MediaDescriptor {
+            zero_start: properties.zero_start,
             duration_s: Some(properties.duration_s),
             width: Some(properties.width),
             height: Some(properties.height),

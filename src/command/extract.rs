@@ -22,6 +22,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+mod shared;
+
 /// Generate capture bmp images from a video using ffmpeg.
 #[derive(clap::Parser, Debug, Clone)]
 #[group(skip)]
@@ -75,6 +77,8 @@ pub struct Extract {
 /// Optional media properties used to avoid repeating ffprobe work in preview services.
 #[derive(Clone, Debug, Default)]
 pub struct MediaDescriptor {
+    /// Both container and selected video start at zero, confirmed by a local probe.
+    pub zero_start: bool,
     pub duration_s: Option<f32>,
     pub width: Option<u32>,
     pub height: Option<u32>,

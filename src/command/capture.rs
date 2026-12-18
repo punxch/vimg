@@ -63,6 +63,7 @@ pub(crate) struct CapturePlan {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MediaProperties {
+    pub(crate) zero_start: bool,
     pub(crate) duration_s: f32,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -515,6 +516,7 @@ impl Capture {
     pub(crate) fn start(
         &self,
         policy: CaptureBackendPolicy,
+        windows: FfmpegWindows,
         authority: bool,
         wait_for_cleanup: impl Fn() -> anyhow::Result<()>,
     ) -> Result<CaptureStream<'_>, CaptureBackendFailure> {
@@ -544,7 +546,7 @@ impl Capture {
                 .map_err(|error| CaptureBackendFailure::attempt(policy, "cleanup", error))?;
         }
         let inner: Box<dyn CaptureAttempt> = match policy {
-            CaptureBackendPolicy::Ffmpeg => FfmpegCaptureBackend
+            CaptureBackendPolicy::Ffmpeg => windows
                 .start(&self.plan, authority)
                 .map_err(|error| CaptureBackendFailure::attempt(policy, "setup", error))?,
             CaptureBackendPolicy::Libav => {
@@ -621,16 +623,23 @@ trait CaptureBackend {
     -> anyhow::Result<Box<dyn CaptureAttempt>>;
 }
 
-struct FfmpegCaptureBackend;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FfmpegWindows {
+    Separate,
+    Shared,
+}
 
-impl CaptureBackend for FfmpegCaptureBackend {
+impl CaptureBackend for FfmpegWindows {
     fn start(
         &self,
         plan: &CapturePlan,
         authority: bool,
     ) -> anyhow::Result<Box<dyn CaptureAttempt>> {
         Ok(Box::new(FfmpegCaptureAttempt {
-            inner: Extract::stream_pipe(plan, authority)?,
+            inner: match self {
+                Self::Separate => Extract::stream_pipe(plan, authority)?,
+                Self::Shared => Extract::stream_shared(plan, authority)?,
+            },
         }))
     }
 }
@@ -778,6 +787,7 @@ impl CaptureStream<'_> {
 /// Optional probe fields shared by the in-process libavformat probe and the
 /// ffprobe subprocess fallback.
 struct ProbeFields {
+    zero_start: bool,
     duration_s: Option<f32>,
     width: Option<u32>,
     height: Option<u32>,
@@ -785,6 +795,7 @@ struct ProbeFields {
     source_time_base: Option<Rational>,
 }
 
+#[cfg(any(test, feature = "in-process-decode"))]
 impl ProbeFields {
     fn complete(&self) -> bool {
         self.duration_s.is_some()
@@ -833,6 +844,7 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
         .find(|stream| stream.parameters().medium() == MediaType::Video);
     let Some(stream) = stream else {
         return Ok(ProbeFields {
+            zero_start: false,
             duration_s,
             width: None,
             height: None,
@@ -848,7 +860,14 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
         ((*parameters).width, (*parameters).height)
     };
     let time_base = stream.time_base();
+    // The CLI normally lets FFmpeg choose a video. A mapped shared graph
+    // can reproduce that choice unambiguously only for a single video.
+    let zero_start = stream.start_time() == 0
+        && input.streams().filter(|s| s.parameters().medium() == MediaType::Video).count() == 1
+        // SAFETY: the open Input owns this AVFormatContext.
+        && unsafe { (*input.as_ptr()).start_time } == 0;
     Ok(ProbeFields {
+        zero_start,
         duration_s,
         width: (width > 0).then_some(width as u32),
         height: (height > 0).then_some(height as u32),
@@ -860,12 +879,19 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
     })
 }
 
+pub(crate) fn zero_start(container: Option<&str>, video: Option<&str>) -> bool {
+    [container, video]
+        .into_iter()
+        .all(|time| time.and_then(|s| s.parse::<f64>().ok()) == Some(0.0))
+}
+
 fn ffprobe_fields(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
     let probe = crate::process::probe_file(video)?;
-    let stream = probe
+    let mut videos = probe
         .streams
         .iter()
-        .find(|stream| stream.codec_type.as_deref() == Some("video"));
+        .filter(|stream| stream.codec_type.as_deref() == Some("video"));
+    let stream = videos.next();
     let source_time_base = stream
         .map(|stream| {
             let (numerator, denominator) = stream
@@ -876,6 +902,11 @@ fn ffprobe_fields(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
         })
         .transpose()?;
     Ok(ProbeFields {
+        zero_start: videos.next().is_none()
+            && zero_start(
+                probe.format.start_time.as_deref(),
+                stream.and_then(|s| s.start_time.as_deref()),
+            ),
         duration_s: probe
             .format
             .duration
@@ -921,6 +952,10 @@ fn media_properties(extract: &Extract) -> anyhow::Result<MediaProperties> {
         .or_else(|| probe.as_ref()?.source_time_base)
         .context("selected video stream has no time base")?;
     Ok(MediaProperties {
+        zero_start: descriptor.map_or_else(
+            || probe.as_ref().is_some_and(|p| p.zero_start),
+            |m| m.zero_start,
+        ),
         duration_s,
         width,
         height,
@@ -978,6 +1013,7 @@ mod tests {
             output_dir: None,
             video: video.into(),
             media: Some(MediaDescriptor {
+                zero_start: false,
                 duration_s: Some(18.0),
                 width: Some(1920),
                 height: Some(1080),
@@ -999,6 +1035,7 @@ mod tests {
         assert_eq!(
             plan.media(),
             &MediaProperties {
+                zero_start: false,
                 duration_s: 18.0,
                 width: 1920,
                 height: 1080,
@@ -1020,6 +1057,41 @@ mod tests {
                 "00:01", "00:03", "00:05", "00:07", "00:09", "00:11", "00:13", "00:15", "00:16"
             ]
         );
+    }
+
+    #[test]
+    fn shared_decode_requires_known_zero_origin_and_overlapping_windows() {
+        assert!(zero_start(Some("0.000000"), Some("0")));
+        assert!(!zero_start(None, Some("0")));
+        assert!(!zero_start(Some("0"), Some("N/A")));
+        assert!(!zero_start(Some("0.25"), Some("0")));
+        assert!(!zero_start(Some("0"), Some("-0.001")));
+        let mut extract = preview_extract("preview.MKV");
+        let eligible = |input: &Extract| {
+            Capture::plan(input, Some(160), None, true)
+                .unwrap()
+                .capture_plan()
+                .can_share_decode()
+        };
+        extract.media.as_mut().unwrap().duration_s = Some(5.0);
+        assert!(!eligible(&extract));
+        extract.media.as_mut().unwrap().zero_start = true;
+        for (duration, expected) in [
+            (1.5, false),
+            (1.8, true),
+            (5.0, true),
+            (6.75, true),
+            (7.0, false),
+            (15.0, false),
+        ] {
+            extract.media.as_mut().unwrap().duration_s = Some(duration);
+            assert_eq!(eligible(&extract), expected);
+        }
+        extract.media.as_mut().unwrap().duration_s = Some(4.0);
+        extract.media.as_mut().unwrap().codec = Some("hevc".into());
+        assert!(eligible(&extract));
+        extract.media.as_mut().unwrap().codec = Some("vp9".into());
+        assert!(!eligible(&extract));
     }
 
     #[test]
@@ -1281,7 +1353,12 @@ mod tests {
             Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
 
         let error = capture
-            .start(CaptureBackendPolicy::Libav, false, || Ok(()))
+            .start(
+                CaptureBackendPolicy::Libav,
+                FfmpegWindows::Separate,
+                false,
+                || Ok(()),
+            )
             .err()
             .expect("feature-off libav policy must be unavailable");
 
@@ -1298,7 +1375,12 @@ mod tests {
             Capture::plan(&preview_extract("preview.mkv"), Some(160), None, false).unwrap();
 
         let error = capture
-            .start(CaptureBackendPolicy::VideoToolbox, false, || Ok(()))
+            .start(
+                CaptureBackendPolicy::VideoToolbox,
+                FfmpegWindows::Separate,
+                false,
+                || Ok(()),
+            )
             .err()
             .expect("unsupported VideoToolbox policy must be unavailable");
 
@@ -1316,7 +1398,12 @@ mod tests {
         let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
 
         let error = capture
-            .start(CaptureBackendPolicy::Libav, false, || Ok(()))
+            .start(
+                CaptureBackendPolicy::Libav,
+                FfmpegWindows::Separate,
+                false,
+                || Ok(()),
+            )
             .err()
             .expect("unsupported codec must be unavailable before libav starts");
 
@@ -1334,7 +1421,12 @@ mod tests {
         let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
 
         let error = capture
-            .start(CaptureBackendPolicy::VideoToolbox, false, || Ok(()))
+            .start(
+                CaptureBackendPolicy::VideoToolbox,
+                FfmpegWindows::Separate,
+                false,
+                || Ok(()),
+            )
             .err()
             .expect("unsupported codec must be unavailable before VideoToolbox starts");
 
@@ -1582,7 +1674,7 @@ mod tests {
                 started.borrow_mut().push(backend);
                 if backend != CaptureBackendPolicy::Ffmpeg {
                     return capture
-                        .start(backend, false, || Ok(()))
+                        .start(backend, FfmpegWindows::Separate, false, || Ok(()))
                         .map(|_| unreachable!())
                         .map_err(Into::into);
                 }
@@ -1604,6 +1696,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ffmpeg and ffprobe with mux statistics"]
+    fn shared_ffmpeg_matches_separate_windows_for_every_tile_and_source_pts() {
+        let mut extract = preview_extract("tests/fixtures/preview-drain.mkv");
+        extract.media = None;
+        let capture = Capture::plan(&extract, Some(160), None, true).unwrap();
+        let plan = capture.capture_plan();
+        assert!(plan.can_share_decode());
+        let collect = |mode| {
+            let stream = capture
+                .start(CaptureBackendPolicy::Ffmpeg, mode, true, || Ok(()))
+                .unwrap();
+            let mut tiles = std::collections::BTreeMap::new();
+            for _ in 0..plan.capture_frames() * plan.windows().len() {
+                let tile = stream.recv().unwrap();
+                assert!(
+                    tiles
+                        .insert((tile.animation_index, tile.capture_index), tile.image)
+                        .is_none()
+                );
+            }
+            (tiles, stream.finish().unwrap().authority)
+        };
+        let (reference, sources) = collect(FfmpegWindows::Separate);
+        let (shared, actual) = collect(FfmpegWindows::Shared);
+        for &window in plan.slot_windows() {
+            for i in 0..plan.capture_frames() {
+                assert_eq!(
+                    actual[window].frames[i].source_pts,
+                    sources[window].frames[i].source_pts
+                );
+                assert_eq!(
+                    actual[window].frames[i].source_time_base,
+                    sources[window].frames[i].source_time_base
+                );
+                assert!(
+                    shared[&(i, window)] == reference[&(i, window)],
+                    "frame {i}, window {window}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires FFmpeg and the representative Preview input"]
     fn ffmpeg_eof_padding_shares_the_last_complete_tile() {
         let mut extract = preview_extract("sample/input.mkv");
@@ -1611,7 +1746,12 @@ mod tests {
         extract.vfilter = Some("trim=end_frame=1".to_owned());
         let capture = Capture::plan(&extract, Some(160), None, false).unwrap();
         let stream = capture
-            .start(CaptureBackendPolicy::Ffmpeg, false, || Ok(()))
+            .start(
+                CaptureBackendPolicy::Ffmpeg,
+                FfmpegWindows::Separate,
+                false,
+                || Ok(()),
+            )
             .unwrap();
         let first = stream.recv().unwrap();
         for index in 1..stream.plan().capture_frames() {
@@ -1628,7 +1768,12 @@ mod tests {
         let capture =
             Capture::plan(&preview_extract("sample/input.mkv"), Some(160), None, false).unwrap();
         let stream = capture
-            .start(CaptureBackendPolicy::Ffmpeg, true, || Ok(()))
+            .start(
+                CaptureBackendPolicy::Ffmpeg,
+                FfmpegWindows::Separate,
+                true,
+                || Ok(()),
+            )
             .unwrap();
         let plan = stream.plan();
         let capture_count = plan.capture_count();
@@ -1682,6 +1827,7 @@ mod probe_tests {
     #[test]
     fn probe_fields_complete_requires_every_field() {
         let none = ProbeFields {
+            zero_start: false,
             duration_s: None,
             width: None,
             height: None,
@@ -1691,6 +1837,7 @@ mod probe_tests {
         assert!(!none.complete());
         assert!(
             ProbeFields {
+                zero_start: false,
                 duration_s: Some(1.5),
                 width: Some(64),
                 height: Some(64),
