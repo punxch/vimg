@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Tools,
     [Parameter(Mandatory)][string]$FFmpegLicense,
     [Parameter(Mandatory)][string]$Output,
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.2.0'
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.0'
 )
 $ErrorActionPreference = 'Stop'
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
@@ -42,7 +42,7 @@ try {
     $env:PATH = if ($IsWindows) { "$env:SystemRoot\System32" } else { '/usr/bin:/bin' }
     foreach ($file in (Join-Path $stage "gridthumb$suffix"), (Join-Path $bin "ffmpeg$suffix"), (Join-Path $bin "ffprobe$suffix")) {
         if ($IsMacOS) {
-            & /usr/bin/lipo -verify_arch arm64 $file
+            & /usr/bin/lipo $file -verify_arch arm64
             if ($LASTEXITCODE) { throw 'An executable lacks the arm64 slice.' }
             $deps = & /usr/bin/otool -L $file | Select-Object -Skip 1
             if ($LASTEXITCODE -or ($deps -match '^\s+(?!\s|/usr/lib/|/System/Library/)')) { throw 'Use standalone FFmpeg tools for this package.' }
@@ -64,7 +64,9 @@ if ($IsMacOS) {
     [IO.Compression.ZipFile]::CreateFromDirectory($stage.FullName, $zip, [IO.Compression.CompressionLevel]::Fastest, $false)
 }
 $ref = @{
-    url = if ($IsMacOS) { ([uri]$zip).AbsoluteUri } else { $zip }
+    url = if ($IsMacOS) {
+        'file://' + (($zip.Split('/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/')
+    } else { $zip }
     size = (Get-Item -LiteralPath $zip).Length
     sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 }

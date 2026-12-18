@@ -17,13 +17,25 @@ Send one HTTP/1.1 POST per connection to `http://127.0.0.1:<port>/rpc`. Set `Hos
 
 Use a unique ticket and an increasing JavaScript-safe integer sequence per pane. A retry must keep all submission parameters. Start with `after` set to 0 and carry forward the latest revision. Use one outstanding wait per ticket. The server caps each wait at one second. Ignore repeated revisions.
 
-The server accepts `static` or `auto` with `image/jpeg` in the requested formats. The only advertised format is `image/jpeg`. A successful `ready` response includes `cacheHit` and an `artifact` with `relativePath`, `width`, `height` and `format`. Check the decoded image against the dimensions and keep file access inside the session directory. On `failed`, `cancelled` or a protocol error, discard the request. Cancel a ticket once its image is in memory. The last subscriber releases the underlying job.
+The service advertises `image/jpeg` and `image/avif-sequence`. Include `image/jpeg` in every submission. A `ready` response includes `cacheHit` and an `artifact` with `relativePath`, `width`, `height`, and `format`. Keep all file access inside the session directory. Check the actual format and dimensions before displaying a grid.
+
+| Request | First successful response | Next response |
+| --- | --- | --- |
+| `static`, or `auto` with JPEG only | Final JPEG | None |
+| `auto` with both formats and a valid animation in the cache | Final AVIF sequence | None |
+| `auto` with both formats on a cache miss | JPEG with `final=false` | Final AVIF sequence or a terminal error |
+
+Read the JPEG before calling `preview.wait` with `after` set to its revision. This call requests the upgrade. The worker waits 200 ms before starting a new animation. Other subscribers can join the same job. Each subscriber can still read its own JPEG until it requests the upgrade.
+
+Keep the JPEG if the upgrade fails. If a direct AVIF hit fails to decode, submit one `static` request with a new ticket and higher sequence. Cancel a ticket after reading its final image, or when the pane no longer needs it. Cancelling the last subscriber stops the job.
+
+The service stores JPEG and AVIF grids in separate `assets/<key>` directories as `grid.jpg` and `grid.avif`. Each file has a 16 MiB limit. The AVIF profile uses nine 1.5-second samples and produces 30 frames at 20 fps. FFprobe checks decoded frame dimensions, presentation times, and durations before the service publishes the manifest. The service repeats the check after a restart and verifies the file digest and manifest on each cache hit.
 
 The service exits when stdin closes or after 60 idle seconds. It uses a separate cache and lock from the default DDS transport. The HTTP profile runs one FFmpeg job at a time and admits up to ten jobs across all panes.
 
 ## Build a local package
 
-Use the default build and standalone FFmpeg tools for the local ZIP. Run from this repository in PowerShell 7.2 or later. Use a fresh output directory and the actual license file for your FFmpeg build.
+Use the default build and standalone FFmpeg tools for the local ZIP. Animation requires an FFmpeg build with the `libsvtav1` encoder and an FFprobe build that decodes AVIF sequences. Run from this repository in PowerShell 7.2 or later. Use a fresh output directory and the actual license file for your FFmpeg build.
 
 ```powershell
 cargo build --release --locked --bin gridthumb
