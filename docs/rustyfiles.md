@@ -35,15 +35,18 @@ The service exits when stdin closes or after 60 idle seconds. It uses a separate
 
 ## Build a local package
 
-Use the default build and standalone FFmpeg tools for the local ZIP. Animation requires an FFmpeg build with the `libsvtav1` encoder and an FFprobe build that decodes AVIF sequences. Run from this repository in PowerShell 7.2 or later. Use a fresh output directory and the actual license file for your FFmpeg build.
+Use the default features and standalone FFmpeg tools for the local ZIP. Animation requires an FFmpeg build with the `libsvtav1` encoder and an FFprobe build that decodes AVIF sequences. Run from this repository in PowerShell 7.2 or later. Use a fresh output directory and the actual license file for your FFmpeg build.
+
+On Windows x64, link the Visual C++ runtime statically. The packager checks direct imports in the staged files so an installed runtime cannot hide a missing DLL. Set the build flag in a dedicated PowerShell session.
 
 ```powershell
-cargo build --release --locked --bin gridthumb
-./scripts/package-rustyfiles.ps1 -Program target/release/gridthumb.exe -Tools D:/ffmpeg/bin -FFmpegLicense D:/ffmpeg/LICENSE -Output E:/fixtures/addon
-cargo test --locked
-cargo test --locked --test http -- --ignored
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --release --locked --target x86_64-pc-windows-msvc --bin gridthumb
+./scripts/package-rustyfiles.ps1 -Program target/x86_64-pc-windows-msvc/release/gridthumb.exe -Tools D:/ffmpeg/bin -FFmpegLicense D:/ffmpeg/LICENSE -Output E:/fixtures/addon
+cargo test --locked --target x86_64-pc-windows-msvc
+cargo test --locked --target x86_64-pc-windows-msvc --test http -- --ignored
 ```
 
-On Apple Silicon, use `target/release/gridthumb` and native standalone tools. The script checks their linked libraries. It emits a local `addons.json` with one architecture and a SHA-256 digest. Keep the ZIP at its recorded path.
+On Apple Silicon, run `cargo build --release --locked --bin gridthumb`. Use `target/release/gridthumb` and native standalone tools. The script checks their linked libraries. It emits a local `addons.json` with one architecture and a SHA-256 digest. Keep the ZIP at its recorded path.
 
 Use a RustyFiles build with the Gridthumb preview setting. Point `RUSTYFILES_ADDONS_MANIFEST` on Windows or `RF_ADDONS_MANIFEST` on macOS at the absolute path of the local manifest. Install the add-on in Settings and turn on Gridthumb in the preview settings. The local ZIP is for testing. Check signing and third-party distribution terms before sharing a package.

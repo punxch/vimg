@@ -5,9 +5,31 @@ param(
     [Parameter(Mandatory)][string]$Tools,
     [Parameter(Mandatory)][string]$FFmpegLicense,
     [Parameter(Mandatory)][string]$Output,
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.0'
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.1'
 )
 $ErrorActionPreference = 'Stop'
+
+function Test-PortableWindowsBinary([string]$File) {
+    $pe = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($File))
+    try {
+        if ($pe.PEHeaders.CoffHeader.Machine -ne 'Amd64') { throw "$File is not x64." }
+        $imports = $pe.PEHeaders.PEHeader.ImportTableDirectory
+        if (!$imports.Size) { return }
+        $table = $pe.GetSectionData($imports.RelativeVirtualAddress).GetReader()
+        for ($offset = 12; $offset + 4 -le $imports.Size; $offset += 20) {
+            $table.Offset = $offset
+            $nameRva = $table.ReadInt32()
+            if (!$nameRva) { break }
+            $name = $pe.GetSectionData($nameRva).GetReader()
+            $dll = $name.ReadUTF8([Math]::Min(64, $name.Length)).Split([char]0)[0]
+            if ($dll -match '^(vcruntime|msvcp|msvcr|concrt|vcomp)\d.*\.dll$' -and
+                !(Test-Path -LiteralPath (Join-Path (Split-Path $File) $dll) -PathType Leaf)) {
+                throw "$File requires $dll. Use a static runtime or bundle the matching runtime."
+            }
+        }
+    } finally { $pe.Dispose() }
+}
+
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
 if ($IsMacOS -and $arch -eq 'arm64') {
     $key = 'macos-arm64'
@@ -28,6 +50,7 @@ if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath $manifest)) { thro
 $stage = New-Item -ItemType Directory -Path (Join-Path $folder 'stage')
 $bin = New-Item -ItemType Directory -Path (Join-Path $stage 'fallback')
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "gridthumb$suffix")
+if ($IsWindows) { Test-PortableWindowsBinary (Join-Path $stage 'gridthumb.exe') }
 Copy-Item -LiteralPath "$PSScriptRoot/../LICENSE" -Destination $stage
 Copy-Item -LiteralPath $FFmpegLicense -Destination (Join-Path $bin 'LICENSE')
 foreach ($name in 'ffmpeg','ffprobe') {
@@ -36,6 +59,8 @@ foreach ($name in 'ffmpeg','ffprobe') {
 }
 if ($IsWindows) {
     Get-ChildItem -LiteralPath $Tools -Filter '*.dll' -File | Copy-Item -Destination $bin
+    Get-ChildItem -LiteralPath $bin -File | Where-Object Extension -In '.exe','.dll' |
+        ForEach-Object { Test-PortableWindowsBinary $_.FullName }
 }
 $oldPath = $env:PATH
 try {
@@ -46,10 +71,6 @@ try {
             if ($LASTEXITCODE) { throw 'An executable lacks the arm64 slice.' }
             $deps = & /usr/bin/otool -L $file | Select-Object -Skip 1
             if ($LASTEXITCODE -or ($deps -match '^\s+(?!\s|/usr/lib/|/System/Library/)')) { throw 'Use standalone FFmpeg tools for this package.' }
-        } else {
-            $bytes = [IO.File]::ReadAllBytes($file)
-            $offset = [BitConverter]::ToInt32($bytes, 60)
-            if ([BitConverter]::ToUInt16($bytes, $offset+4) -ne 0x8664) { throw 'An executable is not x64.' }
         }
         $flag = if ($file -like "*gridthumb$suffix") { '--version' } else { '-version' }
         $versionInfo = & $file $flag
