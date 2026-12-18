@@ -29,6 +29,7 @@ fn main() -> anyhow::Result<()> {
     let cmd = Command::parse();
 
     _ = ctrlc::set_handler(|| {
+        command::stop_dds_listener();
         temporary::clean();
         std::process::exit(1);
     });

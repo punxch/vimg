@@ -11,7 +11,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command as ProcessCommand, Stdio},
+    process::{Child, Command as ProcessCommand, Stdio},
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
@@ -1148,9 +1148,20 @@ impl Serve {
     }
 }
 
+static DDS_LISTENER: Mutex<Option<Child>> = Mutex::new(None);
+
+pub(crate) fn stop_dds_listener() {
+    let mut listener = DDS_LISTENER.lock().unwrap();
+    if let Some(mut child) = listener.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 fn receive_yazi_requests(scheduler: Arc<Scheduler>, ya: &Path) -> anyhow::Result<()> {
     let replies = Replies::start(ya)?;
     loop {
+        let mut listener = DDS_LISTENER.lock().unwrap();
         let mut child = ProcessCommand::new(ya)
             .args([
                 "sub",
@@ -1167,14 +1178,14 @@ fn receive_yazi_requests(scheduler: Arc<Scheduler>, ya: &Path) -> anyhow::Result
             .stdout
             .take()
             .context("Cannot read messages from `ya sub`")?;
+        *listener = Some(child);
+        drop(listener);
         println!("[serve] Subscribed to Yazi DDS event {REQUEST_EVENT}");
 
         read_dds_stream(BufReader::new(stdout), &scheduler, &replies);
 
-        match child.wait() {
-            Ok(status) => eprintln!("[serve] `ya sub` disconnected ({status}); retrying"),
-            Err(error) => eprintln!("[serve] Cannot wait for `ya sub`: {error}; retrying"),
-        }
+        stop_dds_listener();
+        eprintln!("[serve] `ya sub` disconnected; retrying");
         thread::sleep(Duration::from_secs(1));
     }
 }

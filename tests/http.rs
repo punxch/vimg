@@ -529,6 +529,65 @@ fn parent_eof_during_render_releases_source_and_session() {
     drop(Service::new(&dir.0));
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires ffmpeg and ffprobe"]
+fn interrupting_dds_reaps_its_listener_and_leaves_http_running() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Directory::new();
+    let service = Service::new(&dir.0);
+    let ya = dir.0.join("ya");
+    fs::write(&ya, "#!/bin/sh\necho $$ > listener.pid\nexec sleep 10\n").unwrap();
+    fs::set_permissions(&ya, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut dds = Command::new(env!("CARGO_BIN_EXE_gridthumb"))
+        .args(["serve", "--ya"])
+        .arg(ya)
+        .current_dir(&dir.0)
+        .env("TMPDIR", &dir.0)
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let pid = loop {
+        if let Ok(text) = fs::read_to_string(dir.0.join("listener.pid"))
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid.to_string();
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            let _ = dds.kill();
+            let _ = dds.wait();
+            panic!("DDS listener did not start");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let signal = |flag: &str, id: &str| {
+        Command::new("/bin/kill")
+            .args([flag, id])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(signal("-INT", &dds.id().to_string()));
+    let stopping = Instant::now();
+    while dds.try_wait().unwrap().is_none() {
+        if stopping.elapsed() > Duration::from_secs(3) {
+            let _ = dds.kill();
+            let _ = dds.wait();
+            signal("-TERM", &pid);
+            panic!("DDS did not stop");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if signal("-0", &pid) {
+        signal("-TERM", &pid);
+        panic!("ya sub survived the DDS server");
+    }
+    let response = service.call("capabilities", json!({"protocolMajor":1}));
+    assert_eq!(response["result"]["protocolMajor"], 1);
+}
+
 #[test]
 #[ignore = "requires ffmpeg, ffprobe and the full 60-second idle timeout"]
 fn idle_service_exits_with_parent_pipe_still_open() {
