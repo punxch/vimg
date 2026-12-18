@@ -1,5 +1,8 @@
 # RustyFiles preview service
 
+See the [acceptance record](rustyfiles-acceptance.md) for the tested builds,
+known limitations, and remaining checks.
+
 RustyFiles starts `gridthumb serve --transport http` on demand. The program reads a single UTF-8 JSON line from a private stdin pipe. The parent keeps the pipe open for the lifetime of the service. A terminal launch without this message will wait for input.
 
 ## Protocol 1
