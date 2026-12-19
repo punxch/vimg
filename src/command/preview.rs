@@ -274,7 +274,7 @@ mod native {
         };
         timing.target_pts = Some(target_pts);
         if input.nb_streams() >= 8 {
-            if let Some(index) = super::cues::prime(input, index)? {
+            if let Some(index) = super::cues::prime(input, index, target_pts)? {
                 timing.cue_index_entries = index.entries;
                 timing.cue_index_points = index.points;
             }
