@@ -64,6 +64,7 @@ pub(crate) struct CapturePlan {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MediaProperties {
     pub(crate) zero_start: bool,
+    pub(crate) container_start_us: i64,
     pub(crate) duration_s: f32,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -121,7 +122,7 @@ impl CapturePlan {
         }
         let schedules = windows
             .iter()
-            .map(|window| window.schedule(media.source_time_base))
+            .map(|window| window.schedule_at(media.source_time_base, media.container_start_us))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         let concurrency = effective_concurrency(extract.threads, windows.len());
@@ -259,6 +260,10 @@ impl CapturePlan {
             matches!(self.media().codec.as_str(), "h264" | "hevc"),
             "Capture backend {name} is unavailable: only H.264 and HEVC are supported (found {})",
             self.media().codec,
+        );
+        ensure!(
+            self.media().container_start_us == 0,
+            "Capture backend {name} is unavailable: nonzero container origin requires FFmpeg"
         );
         Ok(())
     }
@@ -788,6 +793,7 @@ impl CaptureStream<'_> {
 /// ffprobe subprocess fallback.
 struct ProbeFields {
     zero_start: bool,
+    container_start_us: i64,
     duration_s: Option<f32>,
     width: Option<u32>,
     height: Option<u32>,
@@ -827,6 +833,13 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
 
     ffmpeg::init().context("initializing software libav")?;
     let input = ffmpeg::format::input(video)?;
+    // SAFETY: the open input owns its AVFormatContext.
+    let container_start = unsafe { (*input.as_ptr()).start_time };
+    let container_start_us = if container_start == ffmpeg::ffi::AV_NOPTS_VALUE {
+        0
+    } else {
+        container_start
+    };
     let duration = input.duration();
     // Match ffprobe's six-decimal duration string exactly so planned capture
     // windows are identical to the ffprobe fallback.
@@ -845,6 +858,7 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
     let Some(stream) = stream else {
         return Ok(ProbeFields {
             zero_start: false,
+            container_start_us,
             duration_s,
             width: None,
             height: None,
@@ -863,11 +877,15 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
     // The CLI normally lets FFmpeg choose a video. A mapped shared graph
     // can reproduce that choice unambiguously only for a single video.
     let zero_start = stream.start_time() == 0
-        && input.streams().filter(|s| s.parameters().medium() == MediaType::Video).count() == 1
-        // SAFETY: the open Input owns this AVFormatContext.
-        && unsafe { (*input.as_ptr()).start_time } == 0;
+        && input
+            .streams()
+            .filter(|s| s.parameters().medium() == MediaType::Video)
+            .count()
+            == 1
+        && container_start == 0;
     Ok(ProbeFields {
         zero_start,
+        container_start_us,
         duration_s,
         width: (width > 0).then_some(width as u32),
         height: (height > 0).then_some(height as u32),
@@ -883,6 +901,13 @@ pub(crate) fn zero_start(container: Option<&str>, video: Option<&str>) -> bool {
     [container, video]
         .into_iter()
         .all(|time| time.and_then(|s| s.parse::<f64>().ok()) == Some(0.0))
+}
+
+pub(super) fn container_start_us(start: Option<&str>) -> anyhow::Result<i64> {
+    let Some(text) = start.filter(|s| *s != "N/A") else {
+        return Ok(0);
+    };
+    super::frame_schedule::timestamp_us(text)
 }
 
 fn ffprobe_fields(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
@@ -902,6 +927,7 @@ fn ffprobe_fields(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
         })
         .transpose()?;
     Ok(ProbeFields {
+        container_start_us: container_start_us(probe.format.start_time.as_deref())?,
         zero_start: videos.next().is_none()
             && zero_start(
                 probe.format.start_time.as_deref(),
@@ -952,6 +978,7 @@ fn media_properties(extract: &Extract) -> anyhow::Result<MediaProperties> {
         .or_else(|| probe.as_ref()?.source_time_base)
         .context("selected video stream has no time base")?;
     Ok(MediaProperties {
+        container_start_us: probe.as_ref().map_or(0, |p| p.container_start_us),
         zero_start: descriptor.map_or_else(
             || probe.as_ref().is_some_and(|p| p.zero_start),
             |m| m.zero_start,
@@ -1036,6 +1063,7 @@ mod tests {
             plan.media(),
             &MediaProperties {
                 zero_start: false,
+                container_start_us: 0,
                 duration_s: 18.0,
                 width: 1920,
                 height: 1080,
@@ -1828,6 +1856,7 @@ mod probe_tests {
     fn probe_fields_complete_requires_every_field() {
         let none = ProbeFields {
             zero_start: false,
+            container_start_us: 0,
             duration_s: None,
             width: None,
             height: None,
@@ -1838,6 +1867,7 @@ mod probe_tests {
         assert!(
             ProbeFields {
                 zero_start: false,
+                container_start_us: 0,
                 duration_s: Some(1.5),
                 width: Some(64),
                 height: Some(64),

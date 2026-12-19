@@ -107,34 +107,62 @@ impl CaptureWindow {
         self.frame_count
     }
 
-    pub(crate) fn source_pts_offset(self, source_time_base: Rational) -> anyhow::Result<i64> {
+    pub(crate) fn source_pts_offset(
+        self,
+        source_time_base: Rational,
+        origin_us: i64,
+    ) -> anyhow::Result<i64> {
         anyhow::ensure!(
             source_time_base.numerator > 0 && source_time_base.denominator > 0,
             "capture window requires a positive source time base"
         );
-        // FFmpeg receives the shortest decimal representation of this f32.
-        // Parse the same string as f64 so values near a half-tick round on the
-        // same side as the authority path's setpts expression.
-        let ffmpeg_start_s = self.start_s.to_string().parse::<f64>()?;
-        let source_pts_offset = (ffmpeg_start_s * f64::from(source_time_base.denominator)
-            / f64::from(source_time_base.numerator))
-        .round();
-        anyhow::ensure!(
-            source_pts_offset >= i64::MIN as f64 && source_pts_offset <= i64::MAX as f64,
-            "capture window source PTS offset is out of range"
-        );
-        Ok(source_pts_offset as i64)
+        // FFmpeg parses input -ss in microseconds relative to the container
+        // origin. Rescale the sum once, rounding half ticks away from zero.
+        let start = timestamp_us(&self.start_s.to_string())?;
+        let absolute = start
+            .checked_add(origin_us)
+            .ok_or_else(|| anyhow::anyhow!("capture window origin overflow"))?;
+        let ticks = i128::from(absolute) * i128::from(source_time_base.denominator);
+        let divisor = i128::from(source_time_base.numerator) * 1_000_000;
+        Ok(i64::try_from(
+            (ticks + ticks.signum() * (divisor / 2)) / divisor,
+        )?)
     }
 
-    pub(crate) fn schedule(self, source_time_base: Rational) -> anyhow::Result<FrameSchedule> {
+    pub(crate) fn schedule_at(
+        self,
+        source_time_base: Rational,
+        origin_us: i64,
+    ) -> anyhow::Result<FrameSchedule> {
         FrameSchedule::new(
             self.capture_index,
             source_time_base,
-            self.source_pts_offset(source_time_base)?,
+            self.source_pts_offset(source_time_base, origin_us)?,
             self.frame_rate,
             self.frame_count,
         )
     }
+}
+
+/// Decimal seconds as passed to FFmpeg or reported by ffprobe. Ignore
+/// sub-microsecond digits just as the input duration parser does.
+pub(super) fn timestamp_us(value: &str) -> anyhow::Result<i64> {
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    let (seconds, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    anyhow::ensure!(
+        fraction.bytes().all(|b| b.is_ascii_digit()),
+        "invalid timestamp"
+    );
+    let mut digits = [b'0'; 6];
+    let n = fraction.len().min(6);
+    digits[..n].copy_from_slice(&fraction.as_bytes()[..n]);
+    let micros = i128::from(seconds.parse::<u64>()?) * 1_000_000
+        + i128::from(std::str::from_utf8(&digits)?.parse::<u32>()?);
+    Ok(i64::try_from(if value.starts_with('-') {
+        -micros
+    } else {
+        micros
+    })?)
 }
 
 const fn greatest_common_divisor(mut left: u128, mut right: u128) -> u128 {
@@ -636,9 +664,27 @@ mod tests {
         assert_eq!(window.start_s(), 2_746.205);
         assert_eq!(window.duration_s(), 1.5);
         assert_eq!(window.frame_rate(), Rational::new(20, 1));
-        let schedule = window.schedule(Rational::new(1, 1000)).unwrap();
+        let schedule = window.schedule_at(Rational::new(1, 1000), 0).unwrap();
         assert_eq!(schedule.source_pts_offset, 2746205);
         assert_eq!(schedule.frame_count, 30);
+    }
+
+    #[test]
+    fn absolute_seek_rounds_once_in_the_source_time_base() {
+        let ms = Rational::new(1, 1000);
+        let window = CaptureWindow::new(0, 2.7295, 1.5, 30).unwrap();
+        assert_eq!(window.source_pts_offset(ms, 250_000).unwrap(), 2980);
+        assert_eq!(window.source_pts_offset(ms, -2_730_000).unwrap(), -1);
+        assert_eq!(
+            window
+                .source_pts_offset(Rational::new(1, 90_000), 250_000)
+                .unwrap(),
+            268155
+        );
+        assert!(window.source_pts_offset(ms, i64::MAX).is_err());
+        assert_eq!(timestamp_us("-0.250000").unwrap(), -250000);
+        assert_eq!(timestamp_us("0.29166666").unwrap(), 291666);
+        assert!(timestamp_us("inf").is_err());
     }
 
     #[test]
@@ -647,7 +693,7 @@ mod tests {
 
         assert_eq!(window.start_s(), -0.25);
         assert_eq!(
-            window.source_pts_offset(Rational::new(1, 1000)).unwrap(),
+            window.source_pts_offset(Rational::new(1, 1000), 0).unwrap(),
             -250
         );
     }
@@ -676,7 +722,7 @@ mod tests {
     #[test]
     fn late_first_source_frame_is_duplicated_at_the_window_boundary() {
         let window = CaptureWindow::new(7, 2_746.205, 1.5, 30).unwrap();
-        let mut schedule = window.schedule(Rational::new(1, 1000)).unwrap();
+        let mut schedule = window.schedule_at(Rational::new(1, 1000), 0).unwrap();
 
         let selected = schedule
             .push(SourceFrame {
@@ -699,7 +745,7 @@ mod tests {
     fn accumulated_early_source_frame_is_dropped_at_the_window_boundary() {
         let mut schedule = CaptureWindow::new(0, 183.080_34, 1.5, 30)
             .unwrap()
-            .schedule(Rational::new(1, 1000))
+            .schedule_at(Rational::new(1, 1000), 0)
             .unwrap();
         let source_pts = [
             183100, 183141, 183183, 183225, 183266, 183308, 183350, 183392, 183433, 183475, 183517,
@@ -948,16 +994,20 @@ mod tests {
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration",
+                "format=duration,start_time",
                 "-of",
-                "default=noprint_wrappers=1:nokey=1",
+                "json",
             ])
             .arg(media)
             .output()?;
         ensure_process_success("ffprobe duration", media, &duration_output)?;
-        let duration_s = String::from_utf8(duration_output.stdout)?
-            .trim()
+        let metadata: Value = serde_json::from_slice(&duration_output.stdout)?;
+        let format = &metadata["format"];
+        let duration_s = format["duration"]
+            .as_str()
+            .context("no duration")?
             .parse::<f32>()?;
+        let origin = crate::command::container_start_us(format["start_time"].as_str())?;
         let interval = duration_s / 9.0;
         let mut selected_count = 0;
 
@@ -965,7 +1015,7 @@ mod tests {
             let start_s = (interval * 0.5 + interval * capture_index as f32).min(duration_s - 1.5);
             let window = CaptureWindow::new(capture_index, start_s, 1.5, 30)?;
             let (source_time_base, source_frames) = showinfo_source_frames(media, window)?;
-            let mut schedule = window.schedule(source_time_base)?;
+            let mut schedule = window.schedule_at(source_time_base, origin)?;
             let mut observed = Vec::new();
             for source in source_frames {
                 observed.extend(schedule.push(source)?);
@@ -979,7 +1029,7 @@ mod tests {
                 observed.len()
             );
 
-            let authority_output = authority_frames(media, window)?;
+            let authority_output = authority_frames(media, window, schedule.source_pts_offset())?;
             let authority =
                 crate::command::parse_source_frames(&authority_output, window.frame_count())?;
             let expected = authority
@@ -1015,14 +1065,13 @@ mod tests {
     ) -> anyhow::Result<(Rational, Vec<SourceFrame>)> {
         let start_s = window.start_s().to_string();
         let duration_s = window.duration_s().to_string();
-        let filter = format!("setpts=PTS-round({start_s}/TB),showinfo");
         let output = ProcessCommand::new("ffmpeg")
             .args(["-copyts", "-v", "info", "-threads", "3", "-ss", &start_s])
             .args(["-t", &duration_s, "-i"])
             .arg(media)
             .args([
                 "-vf",
-                &filter,
+                "showinfo",
                 "-fps_mode",
                 "passthrough",
                 "-f",
@@ -1055,14 +1104,9 @@ mod tests {
                     .parse::<i64>()
                     .map_err(Into::into)
             };
-            let relative_pts = value_after("pts:")?;
             frames.push(SourceFrame {
                 input_frame_index: value_after("n:")?,
-                pts: relative_pts
-                    .checked_add(window.source_pts_offset(
-                        source_time_base.context("missing showinfo source time base")?,
-                    )?)
-                    .context("showinfo source PTS overflow")?,
+                pts: value_after("pts:")?,
                 duration: value_after("duration:")?,
             });
         }
@@ -1072,12 +1116,16 @@ mod tests {
         ))
     }
 
-    fn authority_frames(media: &Path, window: CaptureWindow) -> anyhow::Result<String> {
+    fn authority_frames(
+        media: &Path,
+        window: CaptureWindow,
+        offset: i64,
+    ) -> anyhow::Result<String> {
         let start_s = window.start_s().to_string();
         let duration_s = window.duration_s().to_string();
         let frame_count = window.frame_count().to_string();
         let rate = format!("{frame_count}/{duration_s}");
-        let filter = format!("setpts=PTS-round({start_s}/TB)");
+        let filter = format!("setpts=PTS-({offset})");
         let output = ProcessCommand::new("ffmpeg")
             .args(["-copyts", "-v", "error", "-threads", "3", "-ss", &start_s])
             .args(["-t", &duration_s, "-i"])

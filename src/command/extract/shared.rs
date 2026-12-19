@@ -95,9 +95,10 @@ fn shared_command(plan: &CapturePlan, authority: bool) -> Command {
     for (i, window) in windows.iter().enumerate() {
         let start = window.start_s();
         let end = f64::from(start) + f64::from(window.duration_s());
+        let offset = plan.schedules()[i].source_pts_offset();
         // Rawvideo has no stream IDs. Tag one extra row *after* scaling, so
         // mux order can be checked without trusting the order of stderr stats.
-        write!(graph, ";[v{i}]trim=start={start}:end={end:.6},setpts=PTS-round({start}/TB),pad=iw:ih+1:0:0:color=0x47ab{i:02x}[t{i}]").unwrap();
+        write!(graph, ";[v{i}]trim=start={start}:end={end:.6},setpts=PTS-({offset}),pad=iw:ih+1:0:0:color=0x47ab{i:02x}[t{i}]").unwrap();
     }
     let mut cmd = crate::process::ffmpeg_command("ffmpeg", plan.local_only);
     if plan.local_only {

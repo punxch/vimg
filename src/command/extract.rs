@@ -266,6 +266,7 @@ impl Extract {
             plan.vfilter().map(str::to_owned)
         };
         for window in plan.windows().iter().copied() {
+            let source_offset = plan.schedules()[window.capture_index()].source_pts_offset();
             let sender = sender.clone();
             let frame_barrier = Arc::clone(&frame_barrier);
             let authority_records = authority_records.clone();
@@ -276,6 +277,7 @@ impl Extract {
                 if let Err(error) = Self::capture_pipe_stream(
                     PipeCapture {
                         local_only,
+                        source_offset,
                         window,
                         width: frame_w,
                         height: frame_h,
@@ -310,6 +312,7 @@ impl Extract {
     ) -> anyhow::Result<()> {
         let PipeCapture {
             local_only,
+            source_offset,
             window,
             width,
             height,
@@ -337,9 +340,14 @@ impl Extract {
             if use_cuda {
                 cmd.arg2("-hwaccel", "cuda");
             }
-            let authority_filter = authority.then(|| match &vfilter {
-                Some(vfilter) => format!("setpts=PTS-round({start_s}/TB),{vfilter}"),
-                None => format!("setpts=PTS-round({start_s}/TB)"),
+            let authority_filter = authority.then(|| {
+                // Keep original packet PTS in -stats_enc_pre while matching
+                // the presentation clock of the ordinary input-side seek.
+                let shift = format!("setpts=PTS-({source_offset})");
+                match &vfilter {
+                    Some(vfilter) => format!("{shift},{vfilter}"),
+                    None => shift,
+                }
             });
             cmd.arg2("-v", "error")
                 .arg2("-threads", FFMPEG_THREADS_PER_CAPTURE)
@@ -400,12 +408,12 @@ impl Extract {
             } else {
                 None
             };
-            let read_frames = move || -> anyhow::Result<bool> {
+            let read_frames = move || -> anyhow::Result<Option<usize>> {
                 let mut reader = BufReader::new(stdout);
                 let mut last_frame = None;
-                let mut eof = false;
+                let mut decoded = 0;
                 for frame_index in 0..capture_frames as usize {
-                    if !eof {
+                    if frame_index == decoded {
                         let _permit = semaphore.acquire();
                         let mut raw = vec![0; frame_size];
                         match reader.read_exact(&mut raw) {
@@ -418,12 +426,12 @@ impl Extract {
                                     },
                                 )?;
                                 last_frame = Some(Arc::new(image));
+                                decoded += 1;
                             }
                             Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
                                 if frame_barrier.is_cancelled() {
-                                    return Ok(false);
+                                    return Ok(None);
                                 }
-                                eof = true;
                             }
                             Err(error) => {
                                 return Err(error).context(if authority {
@@ -449,10 +457,10 @@ impl Extract {
                         },
                     ) {
                         frame_barrier.cancel();
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
-                Ok(true)
+                Ok(Some(decoded))
             };
             if local_only {
                 crate::process::preview_pipe(
@@ -463,7 +471,7 @@ impl Extract {
                 return Ok(());
             }
             let read_frames = read_frames();
-            if !matches!(read_frames, Ok(true)) {
+            if !matches!(read_frames, Ok(Some(_))) {
                 let _ = child.kill();
             }
             let (status, stderr) = if let Some(stderr_worker) = stderr_worker {
@@ -479,9 +487,9 @@ impl Extract {
                 let output = child.wait_with_output()?;
                 (output.status, output.stderr)
             };
-            if !read_frames? {
+            let Some(decoded) = read_frames? else {
                 return Ok(());
-            }
+            };
             if authority {
                 ensure!(
                     status.success(),
@@ -502,10 +510,16 @@ impl Extract {
                 );
             }
             if let Some(authority_records) = &authority_records {
-                let selected = parse_source_frames(
-                    &String::from_utf8_lossy(&stderr),
-                    capture_frames as usize,
-                )?;
+                // Only an observed EOF can justify padding. Missing stats for
+                // a real tile must still invalidate the whole recording.
+                let mut selected = parse_source_frames(&String::from_utf8_lossy(&stderr), decoded)?;
+                if selected.len() < capture_frames as usize {
+                    let last = selected
+                        .last()
+                        .context("missing source for EOF padding")?
+                        .clone();
+                    selected.resize(capture_frames as usize, last);
+                }
                 let mut records = authority_records
                     .lock()
                     .map_err(|_| anyhow::anyhow!("PTS extraction failed: record lock poisoned"))?;
@@ -607,6 +621,7 @@ type AuthorityRecords = Arc<Mutex<Vec<Option<Vec<SourceSelection>>>>>;
 #[derive(Clone)]
 struct PipeCapture {
     local_only: bool,
+    source_offset: i64,
     window: CaptureWindow,
     width: u32,
     height: u32,
