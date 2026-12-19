@@ -31,6 +31,10 @@ def fixtures(root):
     clips = [
         ('zero.mkv', 30, [], []),
         ('offset.mkv', 30, [], ['-output_ts_offset', '0.25']),
+        ('offset-hevc.mkv', 24, [], ['-output_ts_offset', '0.375']),
+        ('offset-vfr.mkv', 30, [], ['-vf', "select='if(lt(t,2),1,not(mod(n,3)))'",
+                                    '-fps_mode', 'vfr', '-output_ts_offset', '0.125']),
+        ('delayed-video.mov', 24, ['-f', 'lavfi', '-i', 'sine=duration=5'], ['-c:a', 'pcm_s16le']),
         ('fractional.mp4', '24000/1001', [], ['-video_track_timescale', '90000',
                                               '-output_ts_offset', '0.375']),
         ('negative.mkv', 30, ['-f', 'lavfi', '-i', 'sine=duration=5'],
@@ -42,9 +46,9 @@ def fixtures(root):
     ]
     for name, rate, audio, output in clips:
         duration = 4 if name == 'short-track.mkv' else 5
-        lead = ['-itsoffset', '0.45'] if name == 'earlier-audio.mkv' else []
+        lead = ['-itsoffset', '0.45'] if name in ('earlier-audio.mkv', 'delayed-video.mov') else []
         codec = ['-c:v', 'libx264', '-preset', 'fast', '-g', '48']
-        if name == 'open-gop.mkv':
+        if name in ('open-gop.mkv', 'offset-hevc.mkv'):
             codec = ['-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params',
                      'pools=2:frame-threads=1:log-level=error:keyint=24:min-keyint=24:scenecut=0:bframes=4:open-gop=1']
         path = root / name
@@ -63,7 +67,7 @@ def selected_pts(path, manifest):
     stream = info['streams'][0]
     if path.name == 'offset.mkv':
         assert origin == Decimal('0.25')
-    if path.name == 'earlier-audio.mkv':
+    if path.name in ('earlier-audio.mkv', 'delayed-video.mov'):
         assert origin < Decimal(stream['start_time'])
     if path.name == 'negative.mkv':
         assert origin < 0
@@ -105,6 +109,7 @@ def selected_pts(path, manifest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--gridthumb', type=Path, required=True)
+    parser.add_argument('--baseline', type=Path, help='Pre-change build with independent shifted windows')
     args = parser.parse_args()
     cli = args.gridthumb.resolve()
     options = ['-c3', '-H160', '-n9', '--profile', '--capture-backend', 'ffmpeg']
@@ -116,16 +121,35 @@ def main():
             evidence = movie.with_suffix('.json')
             normal = run(cli, 'vcs', *options, '-o', ref, movie)
             record = run(cli, 'authority', 'record', *options, '--manifest', evidence, '-o', trace, movie)
-            origin, padding = selected_pts(movie, json.loads(evidence.read_bytes()))
-            if Decimal(origin):
-                assert b'shared decode windows' not in normal.stderr + record.stderr
+            manifest = json.loads(evidence.read_bytes())
+            origin, padding = selected_pts(movie, manifest)
             if movie.stem == 'short-track':
                 assert all(b'retrying separate windows' in p.stderr for p in (normal, record))
-            if movie.stem in ('zero', 'open-gop'):
+            else:
                 assert all(b'shared decode windows' in p.stderr and b'retrying' not in p.stderr
-                           for p in (normal, record))
+                           for p in (normal, record)), (movie.name, normal.stderr, record.stderr)
             run(cli, 'authority', 'verify', ref, trace)
             assert ref.read_bytes() == trace.read_bytes(), movie.name
+            if args.baseline:
+                base = args.baseline.resolve()
+                before = root / (movie.stem + '-base.avif')
+                old = root / (movie.stem + '-base.json')
+                run(base, 'vcs', *options, '-o', before, movie)
+                assert ref.read_bytes() == before.read_bytes(), (movie.name, 'ordinary AVIF changed')
+                recorded = run(base, 'authority', 'record', *options, '--manifest', old,
+                               '-o', before.with_suffix('.record.avif'), movie)
+                if Decimal(origin) or movie.stem == 'delayed-video':
+                    assert b'shared decode windows' not in recorded.stderr
+                prior = json.loads(old.read_bytes())
+                def sources(m):
+                    return [(f['capture_index'], f['animation_index'], f['source_pts'],
+                             f['source_time_base']) for f in m['selected_frames']]
+                assert sources(prior) == sources(manifest), (movie.name, 'selected PTS changed')
+                def grids(m):
+                    return [hashlib.sha256((root / p).read_bytes()).digest()
+                            for p in m['animation']['pre_encoder_visual_frames']]
+                assert len(grids(prior)) == 30 and grids(prior) == grids(manifest), movie.name
+                assert before.with_suffix('.record.avif').read_bytes() == trace.read_bytes(), movie.name
             print(json.dumps(dict(name=movie.name, origin=origin, positions=270, padded=padding,
                                   sha256=hashlib.sha256(ref.read_bytes()).hexdigest())), flush=True)
 

@@ -147,7 +147,7 @@ impl Service {
                         let _ = start.send(job.cache.clone());
                         // The fixture is 2 s of 32x32 H.264 at 20 fps.
                         let media = MediaDescriptor {
-                            zero_start: false,
+                            timing: Default::default(),
                             duration_s: Some(2.0),
                             width: Some(32),
                             height: Some(32),

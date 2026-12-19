@@ -158,7 +158,7 @@ impl Source {
             .and_then(|tb| tb.split_once('/'))
             .context("No time base")?;
         Ok(MediaDescriptor {
-            zero_start: crate::command::zero_start(
+            timing: crate::command::MediaTiming::from_probe(
                 media["format"]["start_time"].as_str(),
                 video["start_time"].as_str(),
             ),

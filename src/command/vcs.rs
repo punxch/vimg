@@ -1388,7 +1388,7 @@ mod tests {
         .unwrap();
         vcs.args.capture_frames = Some(30);
         vcs.args.media = Some(command::MediaDescriptor {
-            zero_start: false,
+            timing: Default::default(),
             duration_s: Some(18.0),
             width: Some(1920),
             height: Some(1080),
@@ -1817,7 +1817,7 @@ mod tests {
     #[ignore = "requires ffmpeg with libsvtav1"]
     fn short_video_track_retries_the_whole_preview_without_leaving_partial_output() {
         let root = temporary_test_dir("shared-fallback");
-        let render = |name: &str, zero_start| {
+        let render = |name: &str, timing| {
             let mut vcs = Vcs::try_parse_from([
                 "gridthumb",
                 "--capture-backend",
@@ -1831,7 +1831,7 @@ mod tests {
             // Simulate a longer audio track. The final window has only 20
             // video frames and needs the separate decoder's EOF padding.
             vcs.args.media = Some(command::MediaDescriptor {
-                zero_start,
+                timing,
                 duration_s: Some(2.5),
                 width: Some(32),
                 height: Some(32),
@@ -1845,8 +1845,11 @@ mod tests {
             vcs.run().unwrap();
             fs::read(output).unwrap()
         };
-        let reference = render("separate.avif", false);
-        let retried = render("retried.avif", true);
+        let reference = render("separate.avif", Default::default());
+        let retried = render(
+            "retried.avif",
+            command::MediaTiming::from_probe(Some("0"), Some("0")),
+        );
         assert!(!reference.is_empty() && reference == retried);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();

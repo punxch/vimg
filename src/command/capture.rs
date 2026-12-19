@@ -63,13 +63,38 @@ pub(crate) struct CapturePlan {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MediaProperties {
-    pub(crate) zero_start: bool,
-    pub(crate) container_start_us: i64,
+    pub(crate) timing: MediaTiming,
     pub(crate) duration_s: f32,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) codec: String,
     pub(crate) source_time_base: Rational,
+}
+
+/// Only a locally probed, unambiguous stream can share the FFmpeg input.
+/// The video track can start later than the container (e.g. leading audio).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MediaTiming {
+    pub(crate) container_us: Option<i64>,
+    pub(crate) video_us: Option<i64>,
+}
+
+impl MediaTiming {
+    pub(crate) fn from_probe(container: Option<&str>, video: Option<&str>) -> Self {
+        let parse = |value: &str| super::frame_schedule::timestamp_us(value).ok();
+        Self {
+            container_us: container.and_then(parse),
+            video_us: video.and_then(parse),
+        }
+    }
+
+    pub(crate) fn known(self) -> bool {
+        self.container_us.is_some() && self.video_us.is_some()
+    }
+
+    pub(crate) fn shifted(self) -> bool {
+        self.container_us != Some(0) || self.video_us != Some(0)
+    }
 }
 
 impl CapturePlan {
@@ -122,7 +147,12 @@ impl CapturePlan {
         }
         let schedules = windows
             .iter()
-            .map(|window| window.schedule_at(media.source_time_base, media.container_start_us))
+            .map(|window| {
+                window.schedule_at(
+                    media.source_time_base,
+                    media.timing.container_us.unwrap_or(0),
+                )
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         let concurrency = effective_concurrency(extract.threads, windows.len());
@@ -262,7 +292,7 @@ impl CapturePlan {
             self.media().codec,
         );
         ensure!(
-            self.media().container_start_us == 0,
+            self.media().timing.container_us.unwrap_or(0) == 0,
             "Capture backend {name} is unavailable: nonzero container origin requires FFmpeg"
         );
         Ok(())
@@ -792,8 +822,7 @@ impl CaptureStream<'_> {
 /// Optional probe fields shared by the in-process libavformat probe and the
 /// ffprobe subprocess fallback.
 struct ProbeFields {
-    zero_start: bool,
-    container_start_us: i64,
+    timing: MediaTiming,
     duration_s: Option<f32>,
     width: Option<u32>,
     height: Option<u32>,
@@ -835,11 +864,7 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
     let input = ffmpeg::format::input(video)?;
     // SAFETY: the open input owns its AVFormatContext.
     let container_start = unsafe { (*input.as_ptr()).start_time };
-    let container_start_us = if container_start == ffmpeg::ffi::AV_NOPTS_VALUE {
-        0
-    } else {
-        container_start
-    };
+    let container_us = (container_start != ffmpeg::ffi::AV_NOPTS_VALUE).then_some(container_start);
     let duration = input.duration();
     // Match ffprobe's six-decimal duration string exactly so planned capture
     // windows are identical to the ffprobe fallback.
@@ -857,8 +882,10 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
         .find(|stream| stream.parameters().medium() == MediaType::Video);
     let Some(stream) = stream else {
         return Ok(ProbeFields {
-            zero_start: false,
-            container_start_us,
+            timing: MediaTiming {
+                container_us,
+                video_us: None,
+            },
             duration_s,
             width: None,
             height: None,
@@ -876,16 +903,23 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
     let time_base = stream.time_base();
     // The CLI normally lets FFmpeg choose a video. A mapped shared graph
     // can reproduce that choice unambiguously only for a single video.
-    let zero_start = stream.start_time() == 0
+    use ffmpeg::Rescale;
+    let video_us = (stream.start_time() != ffmpeg::ffi::AV_NOPTS_VALUE
         && input
             .streams()
             .filter(|s| s.parameters().medium() == MediaType::Video)
             .count()
-            == 1
-        && container_start == 0;
+            == 1)
+        .then(|| {
+            stream
+                .start_time()
+                .rescale(time_base, ffmpeg::Rational(1, 1_000_000))
+        });
     Ok(ProbeFields {
-        zero_start,
-        container_start_us,
+        timing: MediaTiming {
+            container_us,
+            video_us,
+        },
         duration_s,
         width: (width > 0).then_some(width as u32),
         height: (height > 0).then_some(height as u32),
@@ -895,19 +929,6 @@ fn in_process_probe(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
             time_base.denominator(),
         )),
     })
-}
-
-pub(crate) fn zero_start(container: Option<&str>, video: Option<&str>) -> bool {
-    [container, video]
-        .into_iter()
-        .all(|time| time.and_then(|s| s.parse::<f64>().ok()) == Some(0.0))
-}
-
-pub(super) fn container_start_us(start: Option<&str>) -> anyhow::Result<i64> {
-    let Some(text) = start.filter(|s| *s != "N/A") else {
-        return Ok(0);
-    };
-    super::frame_schedule::timestamp_us(text)
 }
 
 fn ffprobe_fields(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
@@ -927,12 +948,12 @@ fn ffprobe_fields(video: &std::path::Path) -> anyhow::Result<ProbeFields> {
         })
         .transpose()?;
     Ok(ProbeFields {
-        container_start_us: container_start_us(probe.format.start_time.as_deref())?,
-        zero_start: videos.next().is_none()
-            && zero_start(
-                probe.format.start_time.as_deref(),
-                stream.and_then(|s| s.start_time.as_deref()),
-            ),
+        timing: MediaTiming::from_probe(
+            probe.format.start_time.as_deref(),
+            stream
+                .filter(|_| videos.next().is_none())
+                .and_then(|s| s.start_time.as_deref()),
+        ),
         duration_s: probe
             .format
             .duration
@@ -978,11 +999,10 @@ fn media_properties(extract: &Extract) -> anyhow::Result<MediaProperties> {
         .or_else(|| probe.as_ref()?.source_time_base)
         .context("selected video stream has no time base")?;
     Ok(MediaProperties {
-        container_start_us: probe.as_ref().map_or(0, |p| p.container_start_us),
-        zero_start: descriptor.map_or_else(
-            || probe.as_ref().is_some_and(|p| p.zero_start),
-            |m| m.zero_start,
-        ),
+        timing: descriptor
+            .map(|m| m.timing)
+            .or_else(|| probe.as_ref().map(|p| p.timing))
+            .unwrap_or_default(),
         duration_s,
         width,
         height,
@@ -1040,7 +1060,7 @@ mod tests {
             output_dir: None,
             video: video.into(),
             media: Some(MediaDescriptor {
-                zero_start: false,
+                timing: MediaTiming::default(),
                 duration_s: Some(18.0),
                 width: Some(1920),
                 height: Some(1080),
@@ -1062,8 +1082,7 @@ mod tests {
         assert_eq!(
             plan.media(),
             &MediaProperties {
-                zero_start: false,
-                container_start_us: 0,
+                timing: MediaTiming::default(),
                 duration_s: 18.0,
                 width: 1920,
                 height: 1080,
@@ -1088,12 +1107,10 @@ mod tests {
     }
 
     #[test]
-    fn shared_decode_requires_known_zero_origin_and_overlapping_windows() {
-        assert!(zero_start(Some("0.000000"), Some("0")));
-        assert!(!zero_start(None, Some("0")));
-        assert!(!zero_start(Some("0"), Some("N/A")));
-        assert!(!zero_start(Some("0.25"), Some("0")));
-        assert!(!zero_start(Some("0"), Some("-0.001")));
+    fn shared_decode_requires_known_timing_and_overlapping_windows() {
+        assert!(!MediaTiming::from_probe(None, Some("0")).known());
+        assert!(!MediaTiming::from_probe(Some("0"), Some("N/A")).known());
+        assert!(!MediaTiming::from_probe(Some("0.000000"), Some("0")).shifted());
         let mut extract = preview_extract("preview.MKV");
         let eligible = |input: &Extract| {
             Capture::plan(input, Some(160), None, true)
@@ -1103,7 +1120,13 @@ mod tests {
         };
         extract.media.as_mut().unwrap().duration_s = Some(5.0);
         assert!(!eligible(&extract));
-        extract.media.as_mut().unwrap().zero_start = true;
+        extract.media.as_mut().unwrap().timing =
+            MediaTiming::from_probe(Some("0.25"), Some("0.458"));
+        let plan = Capture::plan(&extract, Some(160), None, true).unwrap();
+        assert!(plan.capture_plan().can_share_decode());
+        assert_eq!(plan.capture_plan().schedules()[0].source_pts_offset(), 528);
+        extract.media.as_mut().unwrap().timing =
+            MediaTiming::from_probe(Some("-0.25"), Some("0.017"));
         for (duration, expected) in [
             (1.5, false),
             (1.8, true),
@@ -1855,8 +1878,7 @@ mod probe_tests {
     #[test]
     fn probe_fields_complete_requires_every_field() {
         let none = ProbeFields {
-            zero_start: false,
-            container_start_us: 0,
+            timing: MediaTiming::default(),
             duration_s: None,
             width: None,
             height: None,
@@ -1866,8 +1888,7 @@ mod probe_tests {
         assert!(!none.complete());
         assert!(
             ProbeFields {
-                zero_start: false,
-                container_start_us: 0,
+                timing: MediaTiming::default(),
                 duration_s: Some(1.5),
                 width: Some(64),
                 height: Some(64),

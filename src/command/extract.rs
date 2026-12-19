@@ -77,8 +77,7 @@ pub struct Extract {
 /// Optional media properties used to avoid repeating ffprobe work in preview services.
 #[derive(Clone, Debug, Default)]
 pub struct MediaDescriptor {
-    /// Both container and selected video start at zero, confirmed by a local probe.
-    pub zero_start: bool,
+    pub(crate) timing: super::MediaTiming,
     pub duration_s: Option<f32>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -510,16 +509,11 @@ impl Extract {
                 );
             }
             if let Some(authority_records) = &authority_records {
-                // Only an observed EOF can justify padding. Missing stats for
-                // a real tile must still invalidate the whole recording.
-                let mut selected = parse_source_frames(&String::from_utf8_lossy(&stderr), decoded)?;
-                if selected.len() < capture_frames as usize {
-                    let last = selected
-                        .last()
-                        .context("missing source for EOF padding")?
-                        .clone();
-                    selected.resize(capture_frames as usize, last);
-                }
+                let selected = window_selections(
+                    &String::from_utf8_lossy(&stderr),
+                    decoded,
+                    capture_frames as usize,
+                )?;
                 let mut records = authority_records
                     .lock()
                     .map_err(|_| anyhow::anyhow!("PTS extraction failed: record lock poisoned"))?;
@@ -546,6 +540,27 @@ impl Extract {
             run_ffmpeg(false)
         }
     }
+}
+
+/// Only pad observed EOF. Missing stats for real tiles must invalidate the recording.
+fn window_selections(
+    stats: &str,
+    decoded: usize,
+    frames: usize,
+) -> anyhow::Result<Vec<SourceSelection>> {
+    ensure!(
+        decoded > 0 && decoded <= frames,
+        "invalid window frame count"
+    );
+    let mut selected = parse_source_frames(stats, decoded)?;
+    if decoded < frames {
+        let last = selected
+            .last()
+            .context("missing source for EOF padding")?
+            .clone();
+        selected.resize(frames, last);
+    }
+    Ok(selected)
 }
 
 pub struct ExtractData {

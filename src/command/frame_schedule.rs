@@ -129,6 +129,16 @@ impl CaptureWindow {
         )?)
     }
 
+    pub(crate) fn source_end_pts(self, time_base: Rational, origin_us: i64) -> anyhow::Result<i64> {
+        let duration = timestamp_us(&self.duration_s.to_string())?;
+        self.source_pts_offset(
+            time_base,
+            origin_us
+                .checked_add(duration)
+                .ok_or_else(|| anyhow::anyhow!("shared window end overflow"))?,
+        )
+    }
+
     pub(crate) fn schedule_at(
         self,
         source_time_base: Rational,
@@ -1007,7 +1017,7 @@ mod tests {
             .as_str()
             .context("no duration")?
             .parse::<f32>()?;
-        let origin = crate::command::container_start_us(format["start_time"].as_str())?;
+        let origin = timestamp_us(format["start_time"].as_str().unwrap_or("0"))?;
         let interval = duration_s / 9.0;
         let mut selected_count = 0;
 
