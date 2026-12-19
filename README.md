@@ -2,6 +2,9 @@
 CLI for video images. Generate animated video contact sheets fast.
 Uses _ffmpeg_.
 
+The optional [Gridthumb desktop panel](desktop/README.md) manages the Yazi DDS
+queue from a window or the system tray on Windows and macOS.
+
 ![](bbb.540p.avif)
 
 ### Command: vcs

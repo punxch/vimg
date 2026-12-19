@@ -1,0 +1,35 @@
+[package]
+name = "gridthumb-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT"
+description = "Desktop controls for the Gridthumb Yazi preview queue"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = { version = "0.21.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+resvg = { version = "0.49", default-features = false }
+winresource = "0.1"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
