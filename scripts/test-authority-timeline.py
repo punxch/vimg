@@ -27,6 +27,20 @@ def seconds(value):
                 if f32(float(text := format(value, f'.{n}g'))) == value)
 
 
+# Cross the old duration gate, the EOF-clamping boundary, the new
+# coverage gate, and finally the point at which windows separate.
+OVERLAP_CASES = {
+    'after-limit.mkv': (7, True),
+    'clamped.mp4': (9, True),
+    'shifted-vfr.mkv': (10, True),
+    'longer-hevc.mkv': (11, True),
+    'edge.mkv': (12.5, True),
+    'weak.mkv': (13, False),
+    'touching.mkv': (13.5, False),
+    'gaps.mkv': (15, False),
+}
+
+
 def fixtures(root):
     clips = [
         ('zero.mkv', 30, [], []),
@@ -44,11 +58,19 @@ def fixtures(root):
         ('short-track.mkv', 30, ['-f', 'lavfi', '-i', 'sine=duration=5'], ['-c:a', 'pcm_s16le']),
         ('open-gop.mkv', 24, [], []),
     ]
+    for case in OVERLAP_CASES:
+        extra = []
+        if case == 'shifted-vfr.mkv':
+            extra = ['-vf', "select='if(lt(t,5),1,not(mod(n,3)))'", '-fps_mode', 'vfr',
+                     '-output_ts_offset', '0.25']
+        clips.append((case, 30, [], extra))
     for name, rate, audio, output in clips:
-        duration = 4 if name == 'short-track.mkv' else 5
+        duration = OVERLAP_CASES[name][0] if name in OVERLAP_CASES else 5
+        if name == 'short-track.mkv':
+            duration = 4
         lead = ['-itsoffset', '0.45'] if name in ('earlier-audio.mkv', 'delayed-video.mov') else []
         codec = ['-c:v', 'libx264', '-preset', 'fast', '-g', '48']
-        if name in ('open-gop.mkv', 'offset-hevc.mkv'):
+        if name in ('open-gop.mkv', 'offset-hevc.mkv', 'longer-hevc.mkv'):
             codec = ['-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params',
                      'pools=2:frame-threads=1:log-level=error:keyint=24:min-keyint=24:scenecut=0:bframes=4:open-gop=1']
         path = root / name
@@ -123,7 +145,12 @@ def main():
             record = run(cli, 'authority', 'record', *options, '--manifest', evidence, '-o', trace, movie)
             manifest = json.loads(evidence.read_bytes())
             origin, padding = selected_pts(movie, manifest)
-            if movie.stem == 'short-track':
+            if movie.name in OVERLAP_CASES:
+                expected = OVERLAP_CASES[movie.name][1]
+                for p in (normal, record):
+                    assert (b'shared decode windows' in p.stderr) == expected, (movie.name, p.stderr)
+                    assert b'retrying separate windows' not in p.stderr, (movie.name, p.stderr)
+            elif movie.stem == 'short-track':
                 assert all(b'retrying separate windows' in p.stderr for p in (normal, record))
             else:
                 assert all(b'shared decode windows' in p.stderr and b'retrying' not in p.stderr
@@ -138,7 +165,7 @@ def main():
                 assert ref.read_bytes() == before.read_bytes(), (movie.name, 'ordinary AVIF changed')
                 recorded = run(base, 'authority', 'record', *options, '--manifest', old,
                                '-o', before.with_suffix('.record.avif'), movie)
-                if Decimal(origin) or movie.stem == 'delayed-video':
+                if movie.name in OVERLAP_CASES:
                     assert b'shared decode windows' not in recorded.stderr
                 prior = json.loads(old.read_bytes())
                 def sources(m):
@@ -151,6 +178,8 @@ def main():
                 assert len(grids(prior)) == 30 and grids(prior) == grids(manifest), movie.name
                 assert before.with_suffix('.record.avif').read_bytes() == trace.read_bytes(), movie.name
             print(json.dumps(dict(name=movie.name, origin=origin, positions=270, padded=padding,
+                                  shared=b'shared decode windows' in normal.stderr,
+                                  retry=b'retrying separate windows' in normal.stderr,
                                   sha256=hashlib.sha256(ref.read_bytes()).hexdigest())), flush=True)
 
 

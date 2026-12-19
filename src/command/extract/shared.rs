@@ -1,4 +1,4 @@
-//! Decode and scale one short video once, keeping FFmpeg's per-window CFR clocks.
+//! Decode overlapping preview windows once, keeping FFmpeg's per-window CFR clocks.
 
 use super::{
     AuthorityRecords, CaptureFrame, CapturePlan, CommandExt, Extract, FFMPEG_THREADS_PER_CAPTURE,
@@ -17,10 +17,64 @@ use std::{
     thread,
 };
 
+/// Coverage of the ordered capture intervals in source ticks.
+#[derive(Default)]
+struct WindowCoverage {
+    previous: Option<(i64, i64)>,
+    distinct: usize,
+    requested: u64,
+    repeated: u64,
+    gap: bool,
+}
+
+impl WindowCoverage {
+    fn include(&mut self, start: i64, end: i64) -> Option<()> {
+        if start >= end {
+            return None;
+        }
+        if let Some((prev, until)) = self.previous {
+            // EOF clamping can give several slots the same interval. Do not
+            // count it again, even on platforms that retain all nine slots.
+            if (start, end) == (prev, until) {
+                return Some(());
+            }
+            if start < prev || end < until {
+                return None;
+            }
+            if start > until {
+                self.gap = true;
+            } else {
+                // The previous interval has the furthest end. Its overlap
+                // counts precisely the work repeated by this decoder.
+                self.repeated = self.repeated.checked_add(until.abs_diff(start))?;
+            }
+        }
+        self.distinct += 1;
+        self.requested = self.requested.checked_add(end.abs_diff(start))?;
+        self.previous = Some((start, end));
+        Some(())
+    }
+
+    fn fraction(&self) -> f64 {
+        self.repeated as f64 / self.requested.max(1) as f64
+    }
+}
+
 impl CapturePlan {
-    /// Only called for the fixed 3x3 animated preview. For longer videos,
-    /// seeks avoid decoding the gaps and keep distant GOPs independent.
-    pub(crate) fn can_share_decode(&self) -> bool {
+    fn window_coverage(&self) -> Option<WindowCoverage> {
+        let origin = self.media().timing.container_us?;
+        let mut coverage = WindowCoverage::default();
+        for (window, schedule) in self.windows().iter().zip(self.schedules()) {
+            let end = window
+                .source_end_pts(self.media().source_time_base, origin)
+                .ok()?;
+            coverage.include(schedule.source_pts_offset(), end)?;
+        }
+        Some(coverage)
+    }
+
+    /// Called only for the fixed 3x3 animated preview.
+    pub(crate) fn can_share_decode(&self, profile: bool) -> bool {
         let media = self.media();
         let (width, height) = self.frame_dimensions();
         let Some(first) = self.windows().first() else {
@@ -38,16 +92,35 @@ impl CapturePlan {
                     .iter()
                     .any(|e| ext.eq_ignore_ascii_case(e))
             });
-        media.timing.known()
-            && matches!(media.codec.as_str(), "h264" | "hevc")
-            && supported_container
-            && media.duration_s > window
-            && media.duration_s / self.capture_count() as f32 <= window * 0.5
-            && self.windows().last().is_some_and(|w| w.start_s() > first.start_s())
+        if !media.timing.known()
+            || !matches!(media.codec.as_str(), "h264" | "hevc")
+            || !supported_container
+            || media.duration_s <= window
             // At most nine 512x160 RGB tiles per grid, two grids in the queue.
-            && (1..=512).contains(&width)
+            || !(1..=512).contains(&width)
             // CLI scale=-1 may give an odd width. RPC always requests the exact dimensions.
-            && (self.local_only || scaled_width == width)
+            || (!self.local_only && scaled_width != width)
+        {
+            return false;
+        }
+        let Some(coverage) = self.window_coverage() else {
+            return false;
+        };
+        // A single decoder gives up parallel seeks. Large, short-GOP inputs
+        // need more overlap to offset that cost (see report.md).
+        let pixels = u64::from(media.width) * u64::from(media.height);
+        let minimum = if pixels > 1920 * 1080 { 0.25 } else { 0.125 };
+        let shared = !coverage.gap && coverage.distinct > 1 && coverage.fraction() >= minimum;
+        if profile {
+            eprintln!(
+                "[profile] ffmpeg distinct_windows={} overlap={:.2}% minimum={:.1}% gap={} shared={shared}",
+                coverage.distinct,
+                coverage.fraction() * 100.0,
+                minimum * 100.0,
+                coverage.gap
+            );
+        }
+        shared
     }
 }
 
@@ -140,11 +213,9 @@ fn shared_command(plan: &CapturePlan, authority: bool) -> anyhow::Result<Command
     }
     cmd.arg2("-r", windows[0].ffmpeg_frame_rate_arg())
         .args(["-fps_mode", "cfr", "-threads:v", "1", "-pix_fmt", "rgb24"])
-        // -frames:v synchronizes mapped streams to the shortest one. When
-        // the container origin shifts a window beyond EOF, keep the full
-        // output of its peers and extend only that window in the receiver.
-        .arg2_if(shifted, "-t", windows[0].duration_s())
-        .arg2_if(!shifted, "-frames:v", windows[0].frame_count() as u32)
+        // A frame limit on mapped streams can truncate every window to the
+        // shortest one. Bound each CFR clock by time instead.
+        .arg2("-t", windows[0].duration_s())
         .args(["-max_interleave_delta", "0", "-f", "rawvideo"]);
     if authority {
         cmd.args([
@@ -259,8 +330,11 @@ fn read_tiles(
             } else {
                 // Streams start together. A missing slot can only be the
                 // tail of a later window. It must never reappear.
+                // At a cut GOP one window can end a frame short while the
+                // next still has its final tile. Keep that tile pending.
+                let final_frame = animation_index + 1 == frames;
                 ensure!(
-                    allow_padding
+                    (allow_padding || final_frame)
                         && capture_index > 0
                         && animation_index > 0
                         && pending
@@ -317,6 +391,23 @@ fn selections(
 mod tests {
     use super::*;
 
+    #[test]
+    fn overlap_counts_extra_decodes_once_and_ignores_duplicate_slots() {
+        let mut coverage = WindowCoverage::default();
+        for (start, end) in [(-5, 5), (-3, 7), (0, 10), (0, 10)] {
+            coverage.include(start, end).unwrap();
+        }
+        assert_eq!(coverage.distinct, 3);
+        assert_eq!(coverage.requested, 30);
+        assert_eq!(coverage.repeated, 15);
+        assert_eq!(coverage.fraction(), 0.5);
+        assert!(!coverage.gap);
+        coverage.include(11, 21).unwrap();
+        assert!(coverage.gap);
+        assert!(coverage.include(20, 20).is_none());
+        assert!(coverage.include(9, 19).is_none());
+    }
+
     fn layout(windows: usize, frames: usize, allow_padding: bool) -> SharedOutput {
         SharedOutput {
             dimensions: (1, 1),
@@ -371,6 +462,45 @@ mod tests {
         );
         assert!(selections(stats, &[3, 3, 1], 3).is_err());
         assert!(selections(stats, &[3, 1, 1], 3).is_err());
+    }
+
+    #[test]
+    fn zero_origin_only_extends_a_complete_tile_on_the_final_frame() {
+        let mut raw = Vec::new();
+        for (slot, value) in [(0, 1), (1, 2), (0, 3)] {
+            raw.extend([value, 0, 0, 0x47, 0xab, slot]);
+        }
+        let (tx, rx) = sync_channel(4);
+        let (last, counts) = read_tiles(&raw[..], layout(2, 2, false), &tx).unwrap();
+        assert_eq!(counts, [2, 1]);
+        assert_eq!(last.image.as_raw(), &[2, 0, 0]);
+        assert_eq!(
+            rx.try_iter().last().unwrap().unwrap().image.as_raw(),
+            &[3, 0, 0]
+        );
+        let (tx, _rx) = sync_channel(8);
+        assert!(read_tiles(&raw[..], layout(2, 3, false), &tx).is_err());
+        raw.push(9);
+        let (tx, _rx) = sync_channel(4);
+        assert!(read_tiles(&raw[..], layout(2, 2, false), &tx).is_err());
+    }
+
+    #[test]
+    fn short_penultimate_window_does_not_consume_the_final_windows_tile() {
+        let raw = [(0, 1), (1, 2), (2, 3), (0, 4), (2, 5)]
+            .into_iter()
+            .flat_map(|(slot, value)| [value, 0, 0, 0x47, 0xab, slot])
+            .collect::<Vec<_>>();
+        let (tx, rx) = sync_channel(6);
+        let (last, counts) = read_tiles(&raw[..], layout(3, 2, false), &tx).unwrap();
+        assert_eq!(counts, [2, 1, 2]);
+        let tiles: Vec<_> = rx.try_iter().map(Result::unwrap).chain([last]).collect();
+        assert!(Arc::ptr_eq(&tiles[1].image, &tiles[4].image));
+        assert_eq!(tiles[5].image.as_raw(), &[5, 0, 0]);
+        let stats = "0 0 0 10 1/1000\n1 0 2 70 1/1000\n2 0 3 90 1/1000\n0 1 1 50 1/1000\n2 1 4 140 1/1000\n";
+        let sources = selections(stats, &counts, 2).unwrap();
+        assert_eq!(sources[1][1].source_pts, 70);
+        assert_eq!(sources[2][1].source_pts, 140);
     }
 
     #[test]

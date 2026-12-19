@@ -1116,14 +1116,14 @@ mod tests {
             Capture::plan(input, Some(160), None, true)
                 .unwrap()
                 .capture_plan()
-                .can_share_decode()
+                .can_share_decode(false)
         };
         extract.media.as_mut().unwrap().duration_s = Some(5.0);
         assert!(!eligible(&extract));
         extract.media.as_mut().unwrap().timing =
             MediaTiming::from_probe(Some("0.25"), Some("0.458"));
         let plan = Capture::plan(&extract, Some(160), None, true).unwrap();
-        assert!(plan.capture_plan().can_share_decode());
+        assert!(plan.capture_plan().can_share_decode(false));
         assert_eq!(plan.capture_plan().schedules()[0].source_pts_offset(), 528);
         extract.media.as_mut().unwrap().timing =
             MediaTiming::from_probe(Some("-0.25"), Some("0.017"));
@@ -1132,7 +1132,11 @@ mod tests {
             (1.8, true),
             (5.0, true),
             (6.75, true),
-            (7.0, false),
+            (7.0, true),
+            (9.0, true),
+            (12.5, true),
+            (13.0, false),
+            (13.5, false),
             (15.0, false),
         ] {
             extract.media.as_mut().unwrap().duration_s = Some(duration);
@@ -1143,6 +1147,31 @@ mod tests {
         assert!(eligible(&extract));
         extract.media.as_mut().unwrap().codec = Some("vp9".into());
         assert!(!eligible(&extract));
+    }
+
+    #[test]
+    fn overlap_routing_depends_on_actual_coverage_and_source_cost() {
+        for reuse in [true, false] {
+            let choose = |duration, width, height| {
+                let mut extract = preview_extract("preview.mp4");
+                let media = extract.media.as_mut().unwrap();
+                media.duration_s = Some(duration);
+                media.width = Some(width);
+                media.height = Some(height);
+                media.timing = MediaTiming::from_probe(Some("0"), Some("0"));
+                Capture::plan(&extract, Some(160), None, reuse)
+                    .unwrap()
+                    .capture_plan()
+                    .can_share_decode(false)
+            };
+            // 9s: the last two slots coincide. The choice must be independent
+            // of whether the platform collapsed them during planning.
+            assert!(choose(9.0, 3840, 2160));
+            assert!(choose(12.0, 1920, 1080));
+            assert!(choose(12.0, 1080, 1920));
+            assert!(!choose(12.0, 3840, 2160));
+            assert!(!choose(15.0, 640, 360));
+        }
     }
 
     #[test]
@@ -1753,7 +1782,7 @@ mod tests {
         extract.media = None;
         let capture = Capture::plan(&extract, Some(160), None, true).unwrap();
         let plan = capture.capture_plan();
-        assert!(plan.can_share_decode());
+        assert!(plan.can_share_decode(false));
         let collect = |mode| {
             let stream = capture
                 .start(CaptureBackendPolicy::Ffmpeg, mode, true, || Ok(()))

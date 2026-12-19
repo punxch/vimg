@@ -329,7 +329,7 @@ impl Vcs {
                 |windows| run_vcs_attempt(&self, &capture, backend, windows, &attempt_context);
             let result = if backend == command::CaptureBackendPolicy::Ffmpeg
                 && is_in_process_preview_profile(&self, is_jpg, is_webp)
-                && plan.can_share_decode()
+                && plan.can_share_decode(profile)
             {
                 if profile {
                     eprintln!(
