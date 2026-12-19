@@ -4,6 +4,42 @@
 
 报告中的实验环境变量统一使用当前的 `GT_` 前缀。复现迁移前的提交时，请使用该提交定义的变量名。
 
+## 2026-12-19　Matroska 索引校验与非零起点验收修复
+
+以 `74b0d66` 为基线。下文共享解码记录中提到的非零起点验收偏差已修复，非零起点仍不启用共享解码。测试参考 `optimize` 的 `6702985` 和 `66ad318`，沿用 Rust 预览入口与 FFmpeg 解码。
+
+### 时间轴
+
+原先 `authority record` 使用 `-copyts` 保留源 PTS，却只从画面时间里减去取帧窗口起点。普通 `vcs` 按容器起点定位。现在先在微秒单位合并两个时间，再一次性换算为源时间基，半刻度向远离零的方向舍入。源 PTS 仍是视频里的绝对时间。遇到文件尾时，先严格核对实际解码帧的记录数，再按普通预览的规则重复最后一帧的记录。探测到非零容器起点时，自动后端选择使用 FFmpeg，显式指定的进程内后端会报告不可用。
+
+同一份偏移 250 ms 的 H.264 测试片在每个平台分别生成。修复前普通命令与记录模式的第 1 帧 SSIM 在 Windows 为 0.997182，在 Mac 为 0.996871，低于 0.999。修复后两端各自的 30 帧最低 SSIM 均为 1.000000，记录成品与改动前的普通命令成品逐字节相同。
+
+两端各验证 7 份时间轴样片，覆盖零起点、正负偏移、90 kHz 时间基、音轨早于视频、视频轨提前结束和 HEVC 开放 GOP。每份比对 270 个源 PTS 与时间基，检查其确实来自源视频，再验证最终 AVIF。每端共 1890 个位置全部一致。
+
+### Matroska
+
+原生单帧预览只检查前向定位和向后重试需要的索引项。每个候选簇最多检查 32 个元素头，并核对块位置、编号、轨号、时间戳和独立关键帧标记。无法安全定位、需要 CodecState 或存在引用依赖时保留 FFmpeg 解复用器的默认行为。
+
+Windows 和 Apple Silicon 各通过原有 9 个与新增 10 个索引用例。新增用例对照关闭快捷索引的同一份视频，检查 JPEG 摘要和实际命中路径。目标帧损坏时从 9 秒回退至 8 秒，解码配置切换后能输出新的 320×180 画面，HEVC 开放 GOP 命中 CRA。复测需要带 libx264、libx265 和 libsvtav1 的 FFmpeg、FFprobe、Python 3.9 及以上版本和原生预览构建。
+
+```sh
+cargo build --locked --release --bin gridthumb
+cargo build --locked -p gridthumb-preview
+python3 -B scripts/test-authority-timeline.py --gridthumb target/release/gridthumb
+python3 -B scripts/test-matroska-index.py --gridthumb target/debug/gridthumb-preview
+```
+
+### Mac 原有长样片
+
+Apple M4、macOS 26.4.1、Rust 1.99.1。两版命令使用随包 FFmpeg 9.1，原生预览链接 FFmpeg 8.1.2，所需的 x265 4.2 只在临时目录加载。使用 `sample/input.mkv`，先预热一对再交替运行 6 对，时间单位为毫秒。原生预览使用 debug 构建和 `--skip 45 --timings`，九宫格采用 release 和 `vcs -c3 -H160 -n9`。
+
+| 场景 | 原版中位数（范围） | 新版中位数（范围） |
+| --- | ---: | ---: |
+| 原生 JPEG | 53.48（52.34–56.17） | 54.69（53.03–58.08） |
+| 动画 AVIF | 1338.04（1219.86–1807.49） | 1283.96（1237.82–1420.70） |
+
+原生预览从 31708 个 CuePoint 中选出 669 个视频位置，选中 PTS 均为 1647980。两种命令的新旧版输出分别逐字节一致，时间范围重叠，未据此判定性能改善或回退。
+
 ## 2026-12-19　Apple Silicon 共享解码验收
 
 基线为 `bc220d5`，候选版为 `5e41cac` 加上 `e58100d` 的 macOS 管道修复。Apple M4、macOS 26.4.1、Rust 1.99.1，两版都从锁定依赖构建 arm64 默认特性 release。系统 FFmpeg 缺失匹配的 x265 动态库，改用同一份 0.3.2 Mac 包内的 FFmpeg 和 FFprobe 9.1。
