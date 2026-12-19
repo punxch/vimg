@@ -132,7 +132,8 @@ impl Admission {
                     .delivery
                     .as_ref()
                     .map(|(number, _)| (*number, pending.job.cache.as_path()))
-            });
+            })
+            .filter(|(number, _)| last.is_none_or(|(previous, _)| *number > previous));
         #[cfg(all(windows, feature = "in-process-decode"))]
         let last = probing.or(last);
         let (last_number, last_cache) = last?;
@@ -176,23 +177,28 @@ impl Admission {
             .rejected_deliveries
             .retain(|_, record| record.retain_for_replay());
         let sender = self.job.yazi_id.as_ref().unwrap();
-        let records = if matches!(status, DeliveryStatus::Accepted) {
-            state.rejected_deliveries.remove(sender);
-            &mut state.deliveries
-        } else {
-            &mut state.rejected_deliveries
+        let delivery = || Delivery {
+            number,
+            cache: self.job.cache.clone(),
+            refresh: self.job.refresh_ids.get(sender) == Some(&number),
+            status: status.clone(),
+            current_selection: true,
+            updated: Instant::now(),
         };
-        records.insert(
-            sender.clone(),
-            Delivery {
-                number,
-                cache: self.job.cache.clone(),
-                refresh: self.job.refresh_ids.get(sender) == Some(&number),
-                status: status.clone(),
-                current_selection: true,
-                updated: Instant::now(),
-            },
-        );
+        // A previously reserved probe can finish after a newer request
+        // received Busy while intake was closed. Keep both identities.
+        let newer_rejection = state
+            .rejected_deliveries
+            .get(sender)
+            .is_some_and(|d| d.number > number);
+        if matches!(status, DeliveryStatus::Accepted) {
+            if !newer_rejection {
+                state.rejected_deliveries.remove(sender);
+            }
+            state.deliveries.insert(sender.clone(), delivery());
+        } else if !newer_rejection {
+            state.rejected_deliveries.insert(sender.clone(), delivery());
+        }
         Some(Receipt {
             replies,
             sender: sender.clone(),
@@ -268,19 +274,24 @@ impl Replies {
         }
     }
 
-    pub(super) fn start(ya: &Path) -> anyhow::Result<Self> {
+    pub(super) fn start(
+        ya: &Path,
+        managed: Option<Arc<Scheduler>>,
+    ) -> anyhow::Result<(Self, thread::JoinHandle<()>)> {
         let (tx, rx) = mpsc::sync_channel::<(String, &'static str, String)>(32);
         let ya = ya.to_owned();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("gridthumb-dds-replies".into())
             .spawn(move || {
                 for (receiver, event, payload) in rx {
-                    if let Err(e) = publish_yazi_event(&ya, &receiver, event, &payload) {
+                    if let Err(e) =
+                        publish_yazi_event(&ya, &receiver, event, &payload, managed.as_deref())
+                    {
                         eprintln!("[serve] Cannot send {event}: {e}");
                     }
                 }
             })?;
-        Ok(Self(tx))
+        Ok((Self(tx), worker))
     }
 
     pub(super) fn send(
@@ -392,6 +403,44 @@ mod tests {
         let source = source_descriptor(&fs::metadata(&job.file).unwrap()).unwrap();
         let bytes = fs::read(manifest_path(&job.cache, &source)).unwrap();
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["refresh_ids"].clone()
+    }
+
+    #[test]
+    fn managed_refresh_and_cache_hits_report_each_finished_run_once() {
+        use crate::command::serve::wire::Phase;
+        let scheduler = new_service();
+        let root = temporary_test_dir("managed-cache");
+        let fixture = cached_test_job(&root);
+        let snapshot = || scheduler.state.lock().unwrap().snapshot(1);
+        scheduler.set_gates(false, true);
+        scheduler.submit(fixture.clone());
+        let first = scheduler.next();
+        assert_eq!(snapshot().jobs[0].phase, Phase::Running);
+        scheduler.set_gates(true, true);
+        legacy_refresh(&scheduler, &fixture);
+        let rerun = snapshot();
+        assert_eq!(rerun.jobs.len(), 1);
+        assert_eq!(rerun.jobs[0].phase, Phase::Rerun);
+        assert_eq!(rerun.jobs[0].file, first.file.to_string_lossy());
+        let mut renders = 0;
+        complete(&scheduler, &first, &mut renders);
+        let paused = snapshot();
+        assert_eq!(paused.jobs[0].phase, Phase::Queued);
+        assert_eq!(paused.completed, 1);
+        assert_eq!(paused.recent[0].phase, Phase::Completed);
+        scheduler.set_gates(false, true);
+        complete(&scheduler, &scheduler.next(), &mut renders);
+        for _ in 0..20 {
+            scheduler.submit(fixture.clone());
+            complete(&scheduler, &scheduler.next(), &mut renders);
+        }
+        let done = snapshot();
+        assert!(done.jobs.is_empty());
+        assert_eq!(renders, 2);
+        assert_eq!((done.completed, done.failed), (22, 0));
+        assert_eq!(done.recent.len(), 20);
+        assert!(done.recent.iter().all(|row| row.phase == Phase::Cached));
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn legacy_refresh(service: &Scheduler, job: &Job) {

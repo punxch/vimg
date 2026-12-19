@@ -104,8 +104,8 @@ impl Service {
                     gate.wait();
                 }
             };
-            loop {
-                let job = match jobs.next_task() {
+            while let Some(task) = jobs.next_task() {
+                let job = match task {
                     ServiceTask::Process(job) => job,
                     ServiceTask::CheckCleanup(waiters) => {
                         let (job, result) = waiters.resolve(&jobs, policy);
@@ -454,6 +454,32 @@ fn check_reselection(after_exit: bool) {
 }
 
 native_test! {
+    fn managed_stop_waits_for_the_cancelled_native_output_to_be_removed() {
+        let service = Service::new(&["serve"]);
+        service.scheduler.set_gates(false, true);
+        let job = service.job("stop-active.avif");
+        let release = service.pause(&job, true, 1);
+        let old = service.temporary_outputs();
+        let reader = fs::OpenOptions::new().read(true).share_mode(3).open(&old[0]).unwrap();
+        service.scheduler.stop();
+        drop(release);
+        service.cancelled(&job);
+        let queue = Arc::clone(&service.scheduler);
+        let (tx, rx) = mpsc::channel();
+        let cleanup = thread::spawn(move || {
+            queue.wait_for_cleanup();
+            tx.send(()).unwrap();
+        });
+        assert_quiet(&rx);
+        drop(reader);
+        rx.recv_timeout(TIMEOUT).unwrap();
+        cleanup.join().unwrap();
+        assert!(service.temporary_outputs().is_empty());
+        assert!(!job.cache.exists());
+    }
+}
+
+native_test! {
     fn native_drain_reserves_the_cache_until_cleanup_then_runs_one_reselection() {
         check_reselection(false);
     }
@@ -707,6 +733,49 @@ native_test! {
         service.expect_render(&b);
         service.delivered(&b, "56", 23, None);
         assert_eq!(request(&service.scheduler, &b, "34", 11, false), "failed");
+    }
+}
+
+native_test! {
+    fn closing_intake_during_a_probe_keeps_the_old_reservation_and_the_new_busy_receipt() {
+        use crate::command::serve::wire::Phase;
+
+        let service = Service::new(&["serve"]);
+        let fault = service.job("fault.avif");
+        let (old, release) = service.obstruct_cleanup(&fault, 1);
+        service.submit(&fault, "12", 2);
+        drop(release);
+        service.delivered(&fault, "12", 2, Some(&old));
+
+        let queue = &service.scheduler;
+        queue.set_gates(true, true);
+        let first = service.job("first.avif");
+        let peer = service.job("peer.avif");
+        let (probing, resume, _) = pause_probe(&old);
+        let (tx, rx) = mpsc::sync_channel(1);
+        receive(&delivery_line(&first, "56", 3, false), queue, &Replies(tx)).unwrap();
+        probing.recv_timeout(TIMEOUT).unwrap();
+        let snapshot = || queue.state.lock().unwrap().snapshot(1);
+        assert_eq!(snapshot().jobs[0].phase, Phase::Probing);
+        service.submit(&peer, "34", 1);
+        queue.set_gates(true, false);
+        assert_eq!(request(queue, &peer, "56", 4, false), "busy");
+        queue.set_gates(true, true);
+        assert_eq!(request(queue, &peer, "56", 4, false), "busy");
+        queue.set_gates(true, false);
+        assert_eq!(snapshot().jobs.len(), 2);
+        fs::remove_dir_all(&old).unwrap();
+        drop(resume);
+        assert_eq!(next_reply(&rx, "56", "gridthumb-delivery")["status"], "accepted");
+        service.delivered(&peer, "34", 1, Some(&old));
+        assert_eq!(snapshot().jobs[0].phase, Phase::Queued);
+        assert_quiet(&service.rendered);
+        queue.set_gates(true, true);
+        assert_eq!(request(queue, &peer, "56", 4, false), "busy");
+        queue.set_gates(false, true);
+        service.expect_render(&first);
+        let result = service.completion(&first);
+        assert_ready_delivery(&first, &result, "56", Some(3));
     }
 }
 

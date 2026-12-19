@@ -2,7 +2,10 @@
 use super::native_drain::{CleanupFailure, FailureGeneration, NativeDrain};
 use super::vcs::{PreviewInterrupts, PreviewRun};
 mod delivery;
+mod managed;
 mod rpc;
+#[rustfmt::skip]
+mod wire;
 use crate::{command, process::CommandExt};
 use anyhow::{Context, ensure};
 use delivery::{Delivery, DeliveryStatus, Receipt, Replies};
@@ -40,6 +43,9 @@ pub struct Serve {
     /// HTTP uses a private stdin handshake and a fixed single-worker JPEG profile.
     #[arg(long, value_enum, default_value = "dds")]
     transport: Transport,
+    /// Let the desktop control the DDS queue over stdin and stdout.
+    #[arg(long)]
+    managed_stdio: bool,
     /// Yazi CLI executable, matching the version of the running Yazi.
     #[arg(long, default_value = "ya")]
     pub ya: PathBuf,
@@ -204,6 +210,7 @@ impl Job {
 
 #[derive(Default)]
 struct QueueState {
+    control: Option<Box<managed::Control>>,
     #[cfg(all(windows, feature = "in-process-decode"))]
     native_drain: Option<NativeService>,
     #[cfg(all(windows, feature = "in-process-decode"))]
@@ -251,6 +258,7 @@ impl NativeService {
 
 struct ActiveJob {
     run: Arc<PreviewRun>,
+    observed: Option<managed::Running>,
     #[cfg(all(windows, feature = "in-process-decode"))]
     job: Option<Job>,
     // Its subscribers already have a terminal outcome. New interest
@@ -308,9 +316,13 @@ impl CleanupWaiters {
         } else {
             ServiceJobOutcome::Failed(self.error.to_string())
         };
+        let mut state = scheduler.state.lock().unwrap();
+        if let Some(control) = &mut state.control {
+            control.checking = None;
+            control.record(&self.job.file, None, &outcome);
+        }
         if let Some(check) = self.check {
             let status = outcome.delivery_status();
-            let mut state = scheduler.state.lock().unwrap();
             self.recipients.numbered.retain(|id, number| {
                 let key = (Arc::clone(&check), id.clone(), *number);
                 if !state
@@ -331,6 +343,7 @@ impl CleanupWaiters {
                 true
             });
         }
+        drop(state);
         let (subscribers, delivery_numbers) = self.recipients.into_delivery();
         (
             self.job,
@@ -388,7 +401,7 @@ impl Scheduler {
             move |cache, fault| {
                 if let Some(scheduler) = scheduler.upgrade() {
                     let mut state = scheduler.state.lock().unwrap();
-                    state.finish(cache, DeliveryStatus::Cancelled);
+                    state.finish(cache, &ServiceJobOutcome::Cancelled);
                     if let Some(fault) = fault {
                         state
                             .native_drain
@@ -449,7 +462,7 @@ impl Scheduler {
         }
     }
 
-    fn submit_admission(&self, admission: Admission) -> SubmitResult {
+    fn submit_admission(&self, mut admission: Admission) -> SubmitResult {
         let mut state = self.state.lock().unwrap();
         if let Some((result, status)) = admission.replay(&mut state) {
             drop(state);
@@ -458,6 +471,15 @@ impl Scheduler {
                 replies.receipt(admission.job.yazi_id.as_deref().unwrap(), number, &status);
             }
             return result;
+        }
+
+        if state.control.as_ref().is_some_and(|c| !c.accepting) {
+            let receipt = admission.record(&mut state, DeliveryStatus::Busy);
+            drop(state);
+            if let Some(reply) = receipt {
+                reply.send();
+            }
+            return SubmitResult::Busy;
         }
 
         let interrupt = Self::replace_interest(&mut state, &admission.job, admission.latest);
@@ -469,6 +491,7 @@ impl Scheduler {
         if state.native_drain.as_ref().is_some_and(|n| n.probing) {
             self.ready.notify_one();
         }
+        let managed = state.control.is_some();
         drop(state);
         if let Some(handle) = interrupt {
             handle.interrupt();
@@ -477,7 +500,10 @@ impl Scheduler {
             reply.send();
         }
         if let Some(reply) = receipt {
-            println!("[serve] DDS request: {}", result.protocol());
+            service_log(
+                managed,
+                format_args!("[serve] DDS request: {}", result.protocol()),
+            );
             reply.send();
         }
         result
@@ -555,8 +581,12 @@ impl Scheduler {
             return;
         }
         native.probing = false;
+        if state.stopping() {
+            self.ready.notify_all();
+            return;
+        }
         if removed {
-            native.failure = Arc::default();
+            state.native_drain.as_mut().unwrap().failure = Arc::default();
             // Freeze only work admitted to the old generation. Keep the
             // pending request's reserved position through this transition.
             state.freeze_cleanup_waiters(generation.get().unwrap());
@@ -564,9 +594,13 @@ impl Scheduler {
         self.ready.notify_one();
         if let Some(request) = state.native_drain.as_mut().unwrap().pending.take() {
             let (result, receipt) = self.apply_admission(&mut state, request);
+            let managed = state.control.is_some();
             drop(state);
             if let Some(reply) = receipt {
-                println!("[serve] DDS request: {}", result.protocol());
+                service_log(
+                    managed,
+                    format_args!("[serve] DDS request: {}", result.protocol()),
+                );
                 reply.send();
             }
         }
@@ -684,13 +718,22 @@ impl Scheduler {
         }
     }
 
-    fn next_task(&self) -> ServiceTask {
+    fn next_task(&self) -> Option<ServiceTask> {
         let mut state = self.state.lock().unwrap();
         let mut job = loop {
+            if state.stopping() {
+                return None;
+            }
+            let paused = state.control.as_ref().is_some_and(|c| c.paused);
             #[cfg(all(windows, feature = "in-process-decode"))]
-            if let Some(task) = state.recovery_tasks.pop_front() {
+            if let Some(task) = state.next_recovery_task(paused) {
                 match task {
-                    RecoveryTask::Check(waiters) => return ServiceTask::CheckCleanup(waiters),
+                    RecoveryTask::Check(waiters) => {
+                        if let Some(control) = &mut state.control {
+                            control.checking = Some(waiters.job.file.clone());
+                        }
+                        return Some(ServiceTask::CheckCleanup(waiters));
+                    }
                     RecoveryTask::RunSuccessor(key) => {
                         if let Some(job) = state.dequeue_recovery_successor(key) {
                             break job;
@@ -699,6 +742,10 @@ impl Scheduler {
                         continue;
                     }
                 }
+            }
+            if paused {
+                state = self.ready.wait(state).unwrap();
+                continue;
             }
             let QueueState {
                 admission_order,
@@ -748,21 +795,23 @@ impl Scheduler {
         };
         #[cfg(all(windows, feature = "in-process-decode"))]
         let native_job = run.native.as_ref().map(|_| job.clone());
+        let observed = state.control.as_ref().map(|_| managed::Running::new(&job));
         state.active.insert(
             job.cache.clone(),
             ActiveJob {
                 run: Arc::new(run),
+                observed,
                 #[cfg(all(windows, feature = "in-process-decode"))]
                 job: native_job,
                 retired: false,
             },
         );
-        ServiceTask::Process(job)
+        Some(ServiceTask::Process(job))
     }
 
     #[cfg(test)]
     fn next(&self) -> Job {
-        match self.next_task() {
+        match self.next_task().unwrap() {
             ServiceTask::Process(job) => job,
             #[cfg(all(windows, feature = "in-process-decode"))]
             ServiceTask::CheckCleanup(..) => panic!("expected a render job"),
@@ -770,16 +819,16 @@ impl Scheduler {
     }
     #[cfg(test)]
     fn finish(&self, cache: &Path) -> Vec<String> {
-        self.finish_with_status(cache, DeliveryStatus::Ready).0
+        self.finish_job(cache, &ServiceJobOutcome::Published).0
     }
 
-    fn finish_with_status(
+    fn finish_job(
         &self,
         cache: &Path,
-        status: DeliveryStatus,
+        outcome: &ServiceJobOutcome,
     ) -> (Vec<String>, HashMap<String, u64>) {
         let mut state = self.state.lock().unwrap();
-        let result = state.finish(cache, status);
+        let result = state.finish(cache, outcome);
         if !state.queued.is_empty() {
             self.ready.notify_one();
         }
@@ -788,6 +837,18 @@ impl Scheduler {
 }
 
 impl QueueState {
+    #[cfg(all(windows, feature = "in-process-decode"))]
+    fn next_recovery_task(&mut self, paused: bool) -> Option<RecoveryTask> {
+        if !paused {
+            return self.recovery_tasks.pop_front();
+        }
+        let index = self
+            .recovery_tasks
+            .iter()
+            .position(|task| matches!(task, RecoveryTask::Check(_)))?;
+        self.recovery_tasks.remove(index)
+    }
+
     #[cfg(all(windows, feature = "in-process-decode"))]
     fn dequeue_recovery_successor(&mut self, successor: PathBuf) -> Option<Job> {
         if !self.queued.contains_key(&successor) {
@@ -915,7 +976,11 @@ impl QueueState {
     }
 
     fn discard_queued(&mut self, cache: &Path) {
-        self.queued.remove(cache);
+        if let Some(job) = self.queued.remove(cache)
+            && let Some(control) = &mut self.control
+        {
+            control.record(&job.file, None, &ServiceJobOutcome::Cancelled);
+        }
         self.reruns.remove(cache);
         #[cfg(all(windows, feature = "in-process-decode"))]
         self.recovery_tasks
@@ -940,15 +1005,22 @@ impl QueueState {
     fn finish(
         &mut self,
         cache: &Path,
-        status: DeliveryStatus,
+        outcome: &ServiceJobOutcome,
     ) -> (Vec<String>, HashMap<String, u64>) {
-        self.active.remove(cache);
+        if let Some(active) = self.active.remove(cache)
+            && !active.retired
+            && let Some(observed) = active.observed
+            && let Some(control) = &mut self.control
+        {
+            control.record(&observed.file, Some(observed.elapsed_ms()), outcome);
+        }
         if let Some(next_job) = self.reruns.remove(cache) {
             self.queued.insert(next_job.cache.clone(), next_job);
             return (Vec::new(), HashMap::new());
         }
         self.release_if_idle(cache);
-        self.finish_subscribers(cache, status).into_delivery()
+        self.finish_subscribers(cache, outcome.delivery_status())
+            .into_delivery()
     }
 
     fn finish_subscribers(&mut self, cache: &Path, status: DeliveryStatus) -> Recipients {
@@ -1087,31 +1159,52 @@ fn add_subscriber(state: &mut QueueState, job: &Job, latest: bool) {
 impl Serve {
     pub fn run(self) -> anyhow::Result<()> {
         if self.transport == Transport::Http {
+            ensure!(
+                !self.managed_stdio,
+                "--managed-stdio requires DDS transport"
+            );
             return rpc::run();
         }
         let Some(_instance) = super::service_instance::acquire()
             .context("Cannot acquire the gridthumb preview service instance lock")?
         else {
+            ensure!(
+                !self.managed_stdio,
+                "A gridthumb preview service is already running"
+            );
             println!("[serve] A gridthumb preview service is already running; exiting");
             return Ok(());
         };
         self.configure_cpu_policy();
         let scheduler = self.scheduler();
+        if self.managed_stdio {
+            return managed::run(&self, &scheduler);
+        }
         for worker_id in 1..=usize::from(self.jobs) {
-            let worker_scheduler = Arc::clone(&scheduler);
-            let capture_backend = self.capture_backend;
-            let ya = self.ya.clone();
-            thread::Builder::new()
-                .name(format!("gridthumb-worker-{worker_id}"))
-                .spawn(move || worker(worker_id, worker_scheduler, capture_backend, ya))
-                .context("Cannot start a gridthumb service worker")?;
+            self.start_worker(&scheduler, worker_id)?;
         }
 
         println!(
             "[serve] Started {} workers; capacity {MAX_JOBS} running + queued jobs; waiting for Yazi DDS",
             self.jobs
         );
-        receive_yazi_requests(scheduler, &self.ya)
+        let (replies, _) = Replies::start(&self.ya, None)?;
+        let stdout = subscribe(&self.ya, &scheduler)?.unwrap();
+        receive_yazi_requests(&scheduler, &self.ya, replies, stdout)
+    }
+
+    fn start_worker(
+        &self,
+        scheduler: &Arc<Scheduler>,
+        worker_id: usize,
+    ) -> anyhow::Result<thread::JoinHandle<()>> {
+        let scheduler = Arc::clone(scheduler);
+        let capture_backend = self.capture_backend;
+        let ya = self.ya.clone();
+        thread::Builder::new()
+            .name(format!("gridthumb-worker-{worker_id}"))
+            .spawn(move || worker(worker_id, scheduler, capture_backend, ya))
+            .context("Cannot start a gridthumb service worker")
     }
 
     fn scheduler(&self) -> Arc<Scheduler> {
@@ -1159,40 +1252,125 @@ pub(crate) fn stop_dds_listener() {
     }
 }
 
-fn receive_yazi_requests(scheduler: Arc<Scheduler>, ya: &Path) -> anyhow::Result<()> {
-    let replies = Replies::start(ya)?;
-    loop {
-        let mut listener = DDS_LISTENER.lock().unwrap();
-        let mut child = ProcessCommand::new(ya)
-            .args([
-                "sub",
-                &format!(
-                    "{REQUEST_EVENT},{CANCEL_EVENT},{PING_EVENT},{}",
-                    delivery::SUBMIT
-                ),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn_piped()
-            .context("Cannot start `ya sub`; is Yazi installed?")?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("Cannot read messages from `ya sub`")?;
-        *listener = Some(child);
-        drop(listener);
-        println!("[serve] Subscribed to Yazi DDS event {REQUEST_EVENT}");
+fn service_log(managed: bool, message: std::fmt::Arguments<'_>) {
+    if managed {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
+    }
+}
 
-        read_dds_stream(BufReader::new(stdout), &scheduler, &replies);
+fn ya_command(ya: &Path, _managed: bool) -> ProcessCommand {
+    #[cfg(windows)]
+    if _managed {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = ProcessCommand::new(ya);
+        command.creation_flags(CREATE_NO_WINDOW);
+        return command;
+    }
+    ProcessCommand::new(ya)
+}
+
+fn subscribe(
+    ya: &Path,
+    scheduler: &Scheduler,
+) -> anyhow::Result<Option<std::process::ChildStdout>> {
+    let mut listener = DDS_LISTENER.lock().unwrap();
+    let managed = {
+        let state = scheduler.state.lock().unwrap();
+        if state.stopping() {
+            return Ok(None);
+        }
+        state.control.is_some()
+    };
+    let mut child = ya_command(ya, managed)
+        .args([
+            "sub",
+            &format!(
+                "{REQUEST_EVENT},{CANCEL_EVENT},{PING_EVENT},{}",
+                delivery::SUBMIT
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn_piped()
+        .with_context(|| {
+            format!(
+                "Cannot start `ya sub` with {}; is Yazi installed?",
+                ya.display()
+            )
+        })?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Cannot read messages from `ya sub`")?;
+    *listener = Some(child);
+    drop(listener);
+    let mut state = scheduler.state.lock().unwrap();
+    if let Some(control) = &mut state.control {
+        control.error = None;
+    } else {
+        println!("[serve] Subscribed to Yazi DDS event {REQUEST_EVENT}");
+    }
+    Ok(Some(stdout))
+}
+
+fn receive_yazi_requests(
+    scheduler: &Scheduler,
+    ya: &Path,
+    replies: Replies,
+    mut stdout: std::process::ChildStdout,
+) -> anyhow::Result<()> {
+    loop {
+        read_dds_stream(BufReader::new(stdout), scheduler, &replies);
 
         stop_dds_listener();
+        let managed = {
+            let mut state = scheduler.state.lock().unwrap();
+            if state.stopping() {
+                return Ok(());
+            }
+            if let Some(control) = &mut state.control {
+                control.error = Some("ya sub disconnected, retrying".to_owned());
+            }
+            state.control.is_some()
+        };
         eprintln!("[serve] `ya sub` disconnected; retrying");
-        thread::sleep(Duration::from_secs(1));
+        loop {
+            if managed {
+                thread::park_timeout(Duration::from_secs(1));
+            } else {
+                thread::sleep(Duration::from_secs(1));
+            }
+            match subscribe(ya, scheduler) {
+                Ok(Some(stream)) => {
+                    stdout = stream;
+                    break;
+                }
+                Ok(None) => return Ok(()),
+                Err(error) if managed => {
+                    scheduler
+                        .state
+                        .lock()
+                        .unwrap()
+                        .control
+                        .as_mut()
+                        .unwrap()
+                        .error = Some(format!("{error:#}"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
 fn read_dds_stream(input: impl BufRead, scheduler: &Scheduler, replies: &Replies) {
+    let managed = scheduler.state.lock().unwrap().control.is_some();
     for line in input.lines() {
+        if managed && scheduler.state.lock().unwrap().stopping() {
+            break;
+        }
         match line {
             Ok(line) if line.split(',').next() == Some(PING_EVENT) => {
                 let response = service_response(&line)
@@ -1207,7 +1385,10 @@ fn read_dds_stream(input: impl BufRead, scheduler: &Scheduler, replies: &Replies
                 }
             }
             Ok(line) => match submit_dds_message(&line, scheduler) {
-                Ok(result) => println!("[serve] DDS request: {}", result.protocol()),
+                Ok(result) => service_log(
+                    managed,
+                    format_args!("[serve] DDS request: {}", result.protocol()),
+                ),
                 Err(error) => eprintln!("[serve] Invalid DDS request: {error}"),
             },
             Err(error) => {
@@ -1295,23 +1476,30 @@ fn worker(
     capture_backend: command::CaptureBackendPolicy,
     ya: PathBuf,
 ) {
-    loop {
-        let job = match scheduler.next_task() {
+    let managed = scheduler.state.lock().unwrap().control.is_some();
+    let publish = |receiver: &str, event: &str, payload: &str| {
+        publish_yazi_event(&ya, receiver, event, payload, managed.then_some(&scheduler))
+    };
+    while let Some(task) = scheduler.next_task() {
+        #[cfg(not(all(windows, feature = "in-process-decode")))]
+        let ServiceTask::Process(job) = task;
+        #[cfg(all(windows, feature = "in-process-decode"))]
+        let job = match task {
             ServiceTask::Process(job) => job,
-            #[cfg(all(windows, feature = "in-process-decode"))]
             ServiceTask::CheckCleanup(waiters) => {
                 let (job, result) = waiters.resolve(&scheduler, capture_backend);
-                notify_yazi(&job, &result, |receiver, event, payload| {
-                    publish_yazi_event(&ya, receiver, event, payload)
-                });
+                notify_yazi(&job, &result, publish);
                 continue;
             }
         };
         let started = Instant::now();
-        println!(
-            "[serve:{worker_id}] Processing: {} -> {}",
-            job.file_name(),
-            job.cache.display()
+        service_log(
+            managed,
+            format_args!(
+                "[serve:{worker_id}] Processing: {} -> {}",
+                job.file_name(),
+                job.cache.display()
+            ),
         );
         let completion = complete_job(
             &scheduler,
@@ -1327,24 +1515,31 @@ fn worker(
             report_mi_stats();
         }
         if completion.outcome == ServiceJobOutcome::Reused {
-            println!("[serve:{worker_id}] Cache hit: {}", job.file_name());
+            service_log(
+                managed,
+                format_args!("[serve:{worker_id}] Cache hit: {}", job.file_name()),
+            );
         }
-        notify_yazi(&job, &completion, |receiver, event, payload| {
-            publish_yazi_event(&ya, receiver, event, payload)
-        });
+        notify_yazi(&job, &completion, publish);
         match completion.outcome {
             ServiceJobOutcome::Published | ServiceJobOutcome::Reused => {
-                println!(
-                    "[serve:{worker_id}] Done: {} ({:.1}s)",
-                    job.file_name(),
-                    started.elapsed().as_secs_f32()
+                service_log(
+                    managed,
+                    format_args!(
+                        "[serve:{worker_id}] Done: {} ({:.1}s)",
+                        job.file_name(),
+                        started.elapsed().as_secs_f32()
+                    ),
                 );
             }
             ServiceJobOutcome::Cancelled => {
-                println!(
-                    "[serve:{worker_id}] Cancelled: {} ({:.3}s)",
-                    job.file_name(),
-                    started.elapsed().as_secs_f32()
+                service_log(
+                    managed,
+                    format_args!(
+                        "[serve:{worker_id}] Cancelled: {} ({:.3}s)",
+                        job.file_name(),
+                        started.elapsed().as_secs_f32()
+                    ),
                 );
             }
             ServiceJobOutcome::Failed(_) => {}
@@ -1428,8 +1623,7 @@ fn complete_job(
             delivery_numbers: HashMap::new(),
         };
     }
-    let (subscribers, delivery_numbers) =
-        scheduler.finish_with_status(&job.cache, outcome.delivery_status());
+    let (subscribers, delivery_numbers) = scheduler.finish_job(&job.cache, &outcome);
     ServiceCompletion {
         outcome,
         subscribers,
@@ -1586,11 +1780,45 @@ fn notify_yazi(
     }
 }
 
-fn publish_yazi_event(ya: &Path, receiver: &str, event: &str, payload: &str) -> anyhow::Result<()> {
-    let status = ProcessCommand::new(ya)
-        .args(["pub-to", receiver, event, "--json", payload])
-        .status()
-        .context("Cannot publish through `ya`")?;
+fn publish_yazi_event(
+    ya: &Path,
+    receiver: &str,
+    event: &str,
+    payload: &str,
+    managed: Option<&Scheduler>,
+) -> anyhow::Result<()> {
+    let mut command = ya_command(ya, managed.is_some());
+    command.args(["pub-to", receiver, event, "--json", payload]);
+    let status = if let Some(scheduler) = managed {
+        if scheduler.state.lock().unwrap().stopping() {
+            return Ok(());
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn_piped()
+            .context("Cannot publish through `ya`")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error.into());
+                }
+            }
+            if scheduler.state.lock().unwrap().stopping() || Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait()?;
+                anyhow::bail!("Stopped `ya pub-to`");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    } else {
+        command.status().context("Cannot publish through `ya`")?
+    };
     ensure!(status.success(), "Yazi notification exited with {status}");
     Ok(())
 }
